@@ -50,11 +50,15 @@ DUR = {"5m": 300, "15m": 900}
 SIDES = ("Up", "Down")
 VARIANTS = {
     "A": dict(name="лучшая цена покупки, обе стороны", offset=0, improve=True, sides="both"),
-    "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
     "G": dict(name="как A, но быстрый ⚡", offset=0, improve=True, sides="both", fast=True),
-    "H": dict(name="как F, но быстрый ⚡", offset=0, improve=True, sides="fav", min_price=0.60, fast=True),
     "I": dict(name="как G ⚡, но не ставим, когда продавцов на лучшей цене заметно больше", offset=0, improve=True,
               sides="both", fast=True, imb=True),
+    "J": dict(name="как I, но ⚡ в 3 раза чувствительнее", offset=0, improve=True, sides="both", fast=True, imb=True,
+              fast_scale=1 / 3),
+    "K": dict(name="как I, но ставим, только когда покупателей на лучшей цене явно больше (≥70%)", offset=0,
+              improve=True, sides="both", fast=True, imb=True, imb_min=0.70),
+    "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
+    "H": dict(name="как F, но быстрый ⚡", offset=0, improve=True, sides="fav", min_price=0.60, fast=True),
     "C": dict(name="только фаворит", offset=0, improve=True, sides="fav"),
     "E": dict(name="фаворит во второй части окна", offset=0, improve=True, sides="fav", min_elapsed=0.4),
     "B": dict(name="на тик ниже лучшей", offset=-1, improve=False, sides="both"),
@@ -126,7 +130,8 @@ class Win:
     last_path: float = 0.0
     done: bool = False          # отписались, ждём итога
     dying: list = field(default_factory=list)                                       # снимаются (ещё живы)
-    fast_until: dict = field(default_factory=lambda: {s: 0.0 for s in SIDES})       # ⚡ сторона под угрозой до
+    fast_until: dict = field(default_factory=dict)          # ⚡ (вариант, сторона) → под угрозой до
+    fast_base: dict = field(default_factory=lambda: {s: 0.0 for s in SIDES})        # для счёта рывков (базовый порог)
     fast_guards: int = 0
 
     @property
@@ -145,7 +150,7 @@ _guard_until: dict[str, float] = {}
 _seen_trades: dict[tuple, float] = {}
 _markouts: list = []                        # (когда, id исполнения, ключ окна, сторона, цена, через сколько)
 _tasks: set = set()
-threat_hooks: list = []                     # fn(окно, сторона, время) — ⚡ рывок Binance против стороны (реал)
+threat_hooks: list = []         # fn(окно, сторона, время, варианты) — ⚡ рывок Binance против стороны (реал)
 counters = {"trades": 0, "fills": 0, "since": time.time()}
 
 
@@ -270,8 +275,9 @@ def book_ok(token: str, now: float) -> bool:
     return max(b["bids"]) < min(b["asks"]) - EPS      # кривой стакан (покупка ≥ продажи) — не котируем
 
 
-def desired_price(w: Win, side: str, now: float, variant: str = "A") -> float | None:
-    """Цена, по которой вариант хочет стоять на этой стороне, или None — не котировать."""
+def desired_price(w: Win, side: str, now: float, variant: str = "A", own_bid: float = 0.0) -> float | None:
+    """Цена, по которой вариант хочет стоять на этой стороне, или None — не котировать.
+    own_bid — наша реальная заявка на лучшей цене (реал): в доле покупателей её не считаем."""
     token = w.tokens[side]
     if not book_ok(token, now):
         return None
@@ -283,7 +289,7 @@ def desired_price(w: Win, side: str, now: float, variant: str = "A") -> float | 
         return None
     if spec.get("min_elapsed") and (now - w.start) < spec["min_elapsed"] * DUR[w.tf]:
         return None
-    if spec.get("imb") and imbalance(token) < float(rt.get("imb_min")) - EPS:
+    if spec.get("imb") and imbalance(token, own_bid) < imb_min(variant) - EPS:
         return None
     price = bid + spec["offset"] * tick
     if spec["improve"] and rt.get("improve") and ask - bid >= 2 * tick - EPS:
@@ -297,11 +303,24 @@ def desired_price(w: Win, side: str, now: float, variant: str = "A") -> float | 
     return price
 
 
-def imbalance(token: str) -> float:
-    """Перекос очереди своей стороны: объём лучшей покупки / (покупки + продажи). Нет данных — 0.5."""
+def imbalance(token: str, own_bid: float = 0.0) -> float:
+    """Перекос очереди своей стороны: объём лучшей покупки / (покупки + продажи). Нет данных — 0.5.
+    own_bid — сколько из лучшей покупки наше (реальная заявка), его не считаем."""
     _b, bsz, _a, asz = book_stream.top_of_book(token)
-    tot = (bsz or 0.0) + (asz or 0.0)
-    return (bsz or 0.0) / tot if tot > 0 else 0.5
+    bsz = max(0.0, (bsz or 0.0) - own_bid)
+    tot = bsz + (asz or 0.0)
+    return bsz / tot if tot > 0 else 0.5
+
+
+def imb_min(v: str) -> float:
+    """Порог доли покупателей варианта: свой (K) или общий из настроек (I, J)."""
+    th = VARIANTS[v].get("imb_min")
+    return float(rt.get("imb_min")) if th is None else float(th)
+
+
+def fast_k(v: str) -> float:
+    """Порог ⚡ варианта в ATR: общий из настроек × множитель варианта (J — в 3 раза чувствительнее)."""
+    return float(rt.get("fast_atr")) * float(VARIANTS[v].get("fast_scale", 1.0))
 
 
 def order_size(w: Win, side: str, variant: str = "A") -> float:
@@ -379,7 +398,7 @@ def manage(w: Win, now: float) -> None:
             if o is not None:
                 cancel(w, key, "нет цены или лимит", now)
             continue
-        if is_fast(v) and w.fast_until[side] > now:           # ⚡ Binance рванул против этой стороны
+        if is_fast(v) and w.fast_until.get(key, 0.0) > now:   # ⚡ Binance рванул против этой стороны
             if o is not None:
                 cancel(w, key, "⚡ рывок против стороны", now)
             continue
@@ -541,10 +560,11 @@ def guard_check(now: float) -> None:
 
 
 def on_binance(asset: str, price: float, ts: float) -> None:
-    """⚡ Каждая сделка Binance: цена за fast_window секунд ушла на ≥ fast_atr × ATR — сторона, против которой
-    ушла цена (рост — Down, падение — Up), у быстрых вариантов снимается и fast_cool секунд не ставится."""
-    k = float(rt.get("fast_atr"))
-    if k <= 0:
+    """⚡ Каждая сделка Binance: цена за fast_window секунд ушла на ≥ порог варианта × ATR — сторона, против
+    которой ушла цена (рост — Down, падение — Up), у этого быстрого варианта снимается и fast_cool секунд не
+    ставится. Порог: общий fast_atr (G, I, K), у J — в 3 раза меньше."""
+    base = float(rt.get("fast_atr"))
+    if base <= 0:
         return
     now = _now()
     # ход считаем по часам Binance (время сделки) — расхождение часов сервера не ломает защиту
@@ -552,22 +572,27 @@ def on_binance(asset: str, price: float, ts: float) -> None:
     if chg is None:
         return
     atr = atr_feed.get(asset, now)
-    if not atr or abs(chg) < k * atr:
+    if not atr:
+        return
+    hit = {v for v in VARIANTS if is_fast(v) and abs(chg) >= fast_k(v) * atr}
+    if not hit:
         return
     side = "Down" if chg > 0 else "Up"
     until = now + float(rt.get("fast_cool"))
+    base_hit = abs(chg) >= base * atr
     for w in list(_wins.values()):
         if w.asset != asset or not (w.start <= now <= w.end):
             continue
-        if w.fast_until[side] <= now:
-            w.fast_guards += 1
-        w.fast_until[side] = max(w.fast_until[side], until)
-        for v in VARIANTS:
-            if is_fast(v):
-                cancel(w, (v, side), "⚡ рывок против стороны", now)
+        if base_hit:
+            if w.fast_base[side] <= now:
+                w.fast_guards += 1
+            w.fast_base[side] = max(w.fast_base[side], until)
+        for v in hit:
+            w.fast_until[(v, side)] = max(w.fast_until.get((v, side), 0.0), until)
+            cancel(w, (v, side), "⚡ рывок против стороны", now)
         for hook in threat_hooks:
             try:
-                hook(w, side, now)
+                hook(w, side, now, hit)
             except Exception as exc:  # noqa: BLE001
                 log.debug("Крючок рывка: %s", exc)
 

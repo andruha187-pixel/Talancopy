@@ -29,8 +29,8 @@ def _tfs(raw: str) -> list:
     return [t for t in (a.strip().lower() for a in (raw or "").split(",")) if t in TFS]
 
 
-VARIANT_KEYS = "AFGHICEBD"
-SCHEMA = 3                      # 2 — пауза после исполнения (06.12); 3 — быстрые варианты G/H/I (06.12, днём)
+VARIANT_KEYS = "AGIJKFHCEBD"
+SCHEMA = 4                      # 2 — пауза после исполнения (06.12); 3 — быстрые G/H/I (06.12); 4 — J, K (06.12, вечер)
 
 
 def _variants(raw: str) -> list:
@@ -65,7 +65,7 @@ def defaults() -> dict:
         "cool15": float(settings.MAKER15_COOLDOWN_SEC),
         "cross_fill": bool(settings.MAKER_CROSS_FILL),
         "live_on": bool(settings.LIVE_ON),
-        "live_variant": (settings.LIVE_VARIANT or "H").strip().upper()[:1] or "H",
+        "live_variant": (settings.LIVE_VARIANT or "I").strip().upper()[:1] or "I",
         "live_markets": _markets(settings.LIVE_MARKETS) or ["btc:5m"],
         "live_size": float(settings.LIVE_SIZE),
         "live_max_shares": float(settings.LIVE_MAX_SHARES),
@@ -124,21 +124,24 @@ def cooldown(tf: str) -> float:
 
 
 def migrate(now: float) -> str:
-    """Обновление схемы. 1→2: исполнения первого теста (без паузы) — в отдельные варианты A1/B1/C1/D1, варианты и
-    паузы — новые по умолчанию. 2→3: включить новые варианты (G, H, I), остальное не трогать.
+    """Обновление схемы. 1→: исполнения первого теста (без паузы) — в отдельные варианты A1/B1/C1/D1, варианты и
+    паузы — новые по умолчанию. 2/3→4: включить варианты v5 (A, G, I, J, K), реал — на I, если его не меняли.
     Возвращает текст для стартового сообщения ("" — ничего не менялось)."""
     cur = storage.get_setting("schema")
     if cur == SCHEMA:
         return ""
     c = storage.conn()
-    if cur == 2:
+    if cur in (2, 3):
         storage.set_setting("schema", SCHEMA)
         storage.set_setting("schema_since", now)
         reset_cache()
-        set("variants", ["A", "F", "G", "H", "I"])      # явно — даже если в Coolify задан старый MAKER_VARIANTS
-        return ("⚡ Обновление теста v4: добавлены быстрые варианты G (как A), H (как F) и I (как G, но не ставит "
-                "сторону, когда продавцов на лучшей цене заметно больше) — снимают заявку стороны сразу после рывка "
-                "Binance против неё. A и F остались как были — для сравнения. C и E выключены (история в 📊 сохранилась).")
+        set("variants", ["A", "G", "I", "J", "K"])      # явно — даже если в Coolify задан старый MAKER_VARIANTS
+        if storage.get_setting("rt:live_variant") in (None, "H", "C"):    # реал не перенастраивали — на лидера I
+            set("live_variant", "I")
+        return ("🧪 Обновление теста v5: I — лидер, он остаётся. Добавлены J (как I, но ⚡ в 3 раза чувствительнее: "
+                "почти все оставшиеся плохие покупки — сразу после хода Binance против нас на 0.05–0.15 ATR) и K "
+                "(как I, но ставим, только когда покупателей на лучшей цене ≥70%). F и H выключены (фавориты от 0.60 — "
+                "худшие), их история в 📊 осталась. Блок ⚔️ считает с этого момента.")
     moved = c.execute("SELECT COUNT(*) FROM mk_fills WHERE variant IN ('A','B','C','D')").fetchone()[0]
     c.execute("UPDATE mk_fills SET variant = variant || '1' WHERE variant IN ('A','B','C','D')")
     storage.set_setting("schema", SCHEMA)

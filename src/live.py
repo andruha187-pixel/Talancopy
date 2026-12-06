@@ -27,14 +27,14 @@ import time
 from dataclasses import dataclass
 
 from config import settings
-from src import maker, market_discovery, pm_client, runtime_state as rt, stats, storage
+from src import book_stream, maker, market_discovery, pm_client, runtime_state as rt, stats, storage
 
 log = logging.getLogger("live")
 
 EPS = 1e-9
 MIN_ORDER = 5.0
 LIVE_VARIANT_KEY = "R"
-LIVE_VARIANTS = ("H", "G", "I", "F", "A", "C", "E")
+LIVE_VARIANTS = ("I", "J", "K", "G", "A", "H", "F", "C", "E")
 DONE_STATUSES = {"MATCHED", "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "CANCELED_NOT_ENOUGH_BALANCE",
                  "CANCELED_MARKET_NOT_FOUND", "CANCELED_EXPIRED_ORDER", "CANCELED_ORDER_TIMED_OUT", "INVALID",
                  "UNMATCHED"}
@@ -100,7 +100,7 @@ def is_on() -> bool:
 
 def variant() -> str:
     v = rt.get("live_variant")
-    return v if v in maker.VARIANTS else "H"
+    return v if v in maker.VARIANTS else "I"
 
 
 def markets() -> set:
@@ -141,6 +141,17 @@ def _win_cost(wkey) -> float:
     return sum(_pos.get((wkey, s), [0.0, 0.0])[1] for s in maker.SIDES)
 
 
+def _own_bid(w, side: str) -> float:
+    """Сколько акций нашей реальной заявки стоит на лучшей цене покупки (для доли покупателей)."""
+    o = _orders.get((w.key, side))
+    if o is None:
+        return 0.0
+    bid = book_stream.top_of_book(w.tokens[side])[0]
+    if bid is None or abs(o.price - bid) > EPS:
+        return 0.0
+    return max(0.0, o.size - o.matched)
+
+
 def wanted(w, side: str, now: float, has_order: bool) -> tuple[float | None, float]:
     """(цена, акций) реальной заявки на этой стороне или (None, 0) — не ставить / снять."""
     if not is_on() or not rt.get("on") or (w.asset, w.tf) not in markets():     # ⏸ Пауза — тоже стоп
@@ -148,11 +159,11 @@ def wanted(w, side: str, now: float, has_order: bool) -> tuple[float | None, flo
     if not maker.in_zone(w, now) or maker.guarded(w.asset, now):
         return None, 0.0
     key = (w.key, side)
-    if maker.is_fast(variant()) and w.fast_until.get(side, 0.0) > now:       # ⚡ рывок Binance против стороны
+    if maker.is_fast(variant()) and w.fast_until.get((variant(), side), 0.0) > now:   # ⚡ рывок против стороны
         return None, 0.0
     if not has_order and now - _last_fill.get(key, 0.0) < rt.cooldown(w.tf):
         return None, 0.0
-    price = maker.desired_price(w, side, now, variant())
+    price = maker.desired_price(w, side, now, variant(), own_bid=_own_bid(w, side))
     if price is None:
         return None, 0.0
     size = min(float(rt.get("live_size")), float(rt.get("live_max_shares")) - _pos.get(key, [0.0, 0.0])[0])
@@ -413,10 +424,12 @@ async def redeem_due(now: float) -> None:
 
 # -------------------------------------------------------------------- цикл ----
 
-def on_threat(w, side: str, now: float) -> None:
-    """⚡ Рывок Binance против стороны: у быстрого варианта реальную заявку этой стороны снимаем сразу,
-    не дожидаясь шага цикла."""
+def on_threat(w, side: str, now: float, variants=None) -> None:
+    """⚡ Рывок Binance против стороны: если сработал порог нашего варианта — реальную заявку этой стороны
+    снимаем сразу, не дожидаясь шага цикла."""
     if not is_on() or not maker.is_fast(variant()) or (w.asset, w.tf) not in markets():
+        return
+    if variants is not None and variant() not in variants:
         return
     key = (w.key, side)
     if key in _orders and key not in _busy:

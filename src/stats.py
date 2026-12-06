@@ -133,7 +133,7 @@ def stats_text(now: float | None = None) -> str:
             rows.append(f"  {v}: " + ", ".join(parts))
         if rows:
             label = datetime.fromtimestamp(float(since), tz()).strftime("%d.%m %H:%M")
-            lines += [f"⚔️ С обновления ({label}) — одни и те же окна, сравнивай A↔G, F↔H, G↔I:"] + rows + [
+            lines += [f"⚔️ С обновления ({label}) — одни и те же окна, сравнивай A↔G, G↔I, I↔J, I↔K:"] + rows + [
                 "  t выше +2 на 150+ окнах — правило правда зарабатывает; маркаут 5 с ≥ 0 — нас перестали «обстреливать».",
                 ""]
     off_lines = []
