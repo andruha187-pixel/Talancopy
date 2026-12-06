@@ -52,7 +52,7 @@ class Settings:
     # G — как A, но быстрые (снимают заявку стороны по рывку Binance за ~1 с, переставляют за 0.3 с);
     # H — как F, но быстрые; I — как G, и только когда покупателей на лучшей цене не меньше imb_min.
     # C, E (тест v2), B, D (первый тест) — выключены
-    MAKER_VARIANTS: str = os.getenv("MAKER_VARIANTS", "A,G,I,J,K")
+    MAKER_VARIANTS: str = os.getenv("MAKER_VARIANTS", "A,G,I,J,K,S")
 
     # --- Заявка ---
     # Акций в одной заявке (минимум биржи — 5). На каждую сторону (Up и Down) — одна заявка за раз.
@@ -89,6 +89,9 @@ class Settings:
     FAST_COOLDOWN_SEC: float = _get_float("FAST_COOLDOWN_SEC", 2.0)
     FAST_REQUOTE_SEC: float = _get_float("FAST_REQUOTE_SEC", 0.3)
     MAKER_CANCEL_LATENCY_SEC: float = _get_float("MAKER_CANCEL_LATENCY_SEC", 0.2)
+    # Тень реала S: задержки биржи (от решения до ответа), пока реал их не намерил; потом — намеренные медианы
+    SHADOW_PLACE_LAT: float = _get_float("SHADOW_PLACE_LAT", 0.5)
+    SHADOW_CANCEL_LAT: float = _get_float("SHADOW_CANCEL_LAT", 0.5)
     # Вариант I: ставить, только если покупателей на лучшей цене своей стороны ≥ IMB_MIN от (покупатели + продавцы)
     IMB_MIN: float = _get_float("IMB_MIN", 0.4)
 
@@ -107,11 +110,11 @@ class Settings:
     LIVE_REQUOTE_SEC: float = _get_float("LIVE_REQUOTE_SEC", 2.0)
     # …а у быстрых вариантов (G, H, I) — не чаще раза в столько секунд (как в тесте: держаться у лучшей цены)
     LIVE_FAST_REQUOTE_SEC: float = _get_float("LIVE_FAST_REQUOTE_SEC", 0.5)
-    LIVE_POLL_SEC: float = _get_float("LIVE_POLL_SEC", 1.0)
+    LIVE_POLL_SEC: float = _get_float("LIVE_POLL_SEC", 0.5)
     # «Пульс» биржи: пока бот жив, шлёт его раз в 5 с; пропал на 10 с — биржа сама снимает ВСЕ заявки этого ключа
     LIVE_HEARTBEAT: bool = _get_bool("LIVE_HEARTBEAT", True)
     # Погашать выигрыш автоматически после итога окна
-    LIVE_REDEEM: bool = _get_bool("LIVE_REDEEM", True)
+    LIVE_REDEEM: bool = _get_bool("LIVE_REDEEM", False)       # выигрыш забираешь сам на сайте (Claim)
 
     # --- 🛡 Защита от рывков ---
     # Цена монеты (Binance, иначе Chainlink) за GUARD_WINDOW_SEC секунд прошла ≥ GUARD_MOVE_ATR × ATR(1m) —
