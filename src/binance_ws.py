@@ -23,6 +23,7 @@ log = logging.getLogger("binance_ws")
 HISTORY_SEC = 120.0
 _hist: dict[str, deque] = {}          # монета -> deque[(время, цена)]
 _sym2asset: dict[str, str] = {}
+_listeners: list = []           # fn(asset, price, ts) — на каждую сделку Binance (быстрая защита мейкера)
 status = {"connected": False, "last_error": "", "messages": 0, "last_rx": 0.0}
 
 
@@ -64,6 +65,39 @@ def move(asset: str, window_sec: float, now: float | None = None) -> float | Non
     return hi - lo
 
 
+def price_ago(asset: str, sec: float, now: float | None = None) -> float | None:
+    """Цена sec секунд назад: последняя сделка не позже now − sec (если не слишком старая), иначе самая ранняя
+    сделка внутри окна. Нет данных — None."""
+    now = _now() if now is None else now
+    d = _hist.get(asset)
+    if not d:
+        return None
+    edge = now - sec
+    earliest = None
+    for ts, p in reversed(d):
+        if ts > now:
+            continue
+        if ts <= edge:
+            return p if ts >= edge - max(2.0, sec) else earliest
+        earliest = p
+    return earliest
+
+
+def change(asset: str, sec: float, now: float | None = None) -> float | None:
+    """Изменение цены за последние sec секунд (+ — вверх). Нет свежих данных — None."""
+    now = _now() if now is None else now
+    d = _hist.get(asset)
+    if not d or d[-1][0] < now - 2.0:
+        return None
+    p0 = price_ago(asset, sec, now)
+    return None if p0 is None else d[-1][1] - p0
+
+
+def add_listener(fn) -> None:
+    if fn not in _listeners:
+        _listeners.append(fn)
+
+
 def reset() -> None:
     _hist.clear()
 
@@ -95,6 +129,11 @@ def handle(raw) -> None:
         put(asset, price, ts)
         status["messages"] += 1
         status["last_rx"] = _now()
+        for fn in list(_listeners):
+            try:
+                fn(asset, price, ts)
+            except Exception:  # noqa: BLE001 — слушатель не должен ронять поток
+                pass
 
 
 async def run_forever() -> None:

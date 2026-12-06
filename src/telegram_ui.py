@@ -6,6 +6,7 @@
   📤 Файлы      — всё из базы одним zip: исполнения, окна, путь цены, журнал заявок, защита
   ⚙️ Настройки  — рынки 5m/15m, 🪙 монеты, 🧪 варианты правила, размер заявки, цены, окно
                   котирования, перебивать на тик, лимиты окна, 🛡 защита; ✏️ — своё значение сообщением
+  💰 Реальные деньги — настоящие лимитки одного варианта (по умолчанию выключено; включение — с подтверждением)
   ⏸ Пауза / ▶️ Включить
 Управлять может только чат из TELEGRAM_CHAT_ID.
 """
@@ -18,7 +19,7 @@ from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from config import ALL_COINS, settings
-from src import atr_feed, binance_ws, book_stream, chainlink_feed, maker, reporting, runtime_state as rt, stats, storage
+from src import atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, reporting, runtime_state as rt, stats, storage
 
 log = logging.getLogger("telegram")
 
@@ -57,6 +58,10 @@ def rule_text() -> str:
     guard = (f"рывок ≥{g:g} ATR за {rt.get('guard_window'):g} с → снимаю заявки на {rt.get('guard_cooldown'):g} с"
              if g > 0 else "выключена")
     on = maker.enabled_variants()
+    k = rt.get("fast_atr")
+    fast = (f"рывок Binance ≥{k:g} ATR за {rt.get('fast_window'):g} с против стороны → снимаю её заявку и не ставлю "
+            f"{rt.get('fast_cool'):g} с; I ставит, только если покупателей ≥ {rt.get('imb_min') * 100:.0f}%"
+            if k > 0 else "выключена")
     return "\n".join([
         "Варианты: " + ("; ".join(maker.variant_text(v) for v in on) if on else "ни одного (🧪 в ⚙️)"),
         f"Заявка: {rt.get('size'):g} акций на сторону (Up и Down), цена {rt.get('min_price'):.2f}–{rt.get('max_price'):.2f}, "
@@ -65,6 +70,7 @@ def rule_text() -> str:
         f"пауза после исполнения: 5m {rt.get('cool5'):g} с, 15m {rt.get('cool15'):g} с",
         f"Когда: 15m — с {mmss(a15)} до {mmss(b15)} до конца; 5m — с {mmss(a5)} до {mmss(b5)}",
         f"🛡 Защита: {guard}",
+        f"⚡ Быстрая защита (G, H, I): {fast}",
     ])
 
 
@@ -83,10 +89,10 @@ def main_text(now: float | None = None) -> str:
     now = time.time() if now is None else now
     lines = ["🧪 Мейкер — тест без денег: заявки воображаемые, считаю, исполнились бы они и сколько принесли бы", "",
              f"Статус: {'✅ работает' if rt.get('on') else '⏸ на паузе'}",
-             f"Рынки: {markets_text()}", rule_text(), "", stats.today_line(now)]
-    live = maker.live_lines(now)
-    if live:
-        lines += ["", "Сейчас:"] + [f"  {x}" for x in live]
+             f"Рынки: {markets_text()}", rule_text(), "", live.status_line(now), "", stats.today_line(now)]
+    cur = maker.live_lines(now)
+    if cur:
+        lines += ["", "Сейчас (тест):"] + [f"  {x}" for x in cur]
     lines += [""] + feeds_lines(now)
     return "\n".join(lines)
 
@@ -95,7 +101,38 @@ def main_markup() -> InlineKeyboardMarkup:
     onoff = Btn("⏸ Пауза", callback_data="on") if rt.get("on") else Btn("▶️ Включить", callback_data="on")
     return _menu((Btn("📊 Статистика", callback_data="sta"), Btn("📤 Файлы", callback_data="fx")),
                  (Btn("⚙️ Настройки", callback_data="se"), onoff),
-                 (Btn("🔄 Обновить", callback_data="m"),))
+                 (Btn("💰 Реальные деньги", callback_data="lv"), Btn("🔄 Обновить", callback_data="m")))
+
+
+def live_text(head: str = "") -> str:
+    v = rt.get("live_variant")
+    mk = ", ".join(m.replace(":", " ").upper().replace("M", "m") for m in rt.get("live_markets")) or "ни одного"
+    lines = ([head, ""] if head else []) + [
+        "💰 Реальные заявки — НАСТОЯЩИЕ деньги. Повторяют один вариант теста настоящими лимитками «только мейкер»: "
+        "по рынку бот не покупает никогда.", "",
+        live.status_line(),
+        f"Вариант: {maker.variant_text(v) if v in maker.VARIANTS else v}",
+        f"Рынки: {mk}",
+        f"Заявка {rt.get('live_size'):g} акций; не больше {rt.get('live_max_shares'):g} акций на сторону и "
+        f"${rt.get('live_max_usd'):g} на окно; стоп при убытке ${rt.get('live_day_loss'):g} за сутки",
+        "Безопасность: пульс биржи (бот упал — биржа сама снимет заявки за ~10 с), выигрыш погашается сам, "
+        "о каждом окне с покупками — сообщение."]
+    return "\n".join(lines)
+
+
+def live_markup() -> InlineKeyboardMarkup:
+    on = live.is_on()
+    cur = rt.get("live_markets")
+    coins = [c for c in ALL_COINS if c in rt.get("coins") or any(m.startswith(c + ":") for m in cur)] or ["btc"]
+    mk_btns = [Btn(("✅ " if f"{c}:{t}" in cur else "⏸ ") + f"{c.upper()} {t}", callback_data=f"lv:m:{c}:{t}")
+               for c in coins for t in rt.TFS]
+    rows = [(Btn("⏸ Выключить реал", callback_data="lv:off"),) if on else (Btn("✅ Включить реал", callback_data="lv:ask"),),
+            (Btn(f"Вариант {rt.get('live_variant')} ▸", callback_data="lv:var"),
+             Btn("✏️ Размер и лимиты", callback_data="in:live"))]
+    for i in range(0, len(mk_btns), 2):
+        rows.append(tuple(mk_btns[i:i + 2]))
+    rows.append((Btn("🔄 Обновить", callback_data="lv"), BACK))
+    return _menu(*rows)
 
 
 def settings_text(head: str = "") -> str:
@@ -115,7 +152,7 @@ def settings_markup() -> InlineKeyboardMarkup:
         (Btn("✏️ Окно 15m", callback_data="in:w15"), Btn("✏️ Окно 5m", callback_data="in:w5")),
         (Btn(("✅" if rt.get("improve") else "⏸") + " Перебивать на тик", callback_data="imp"),
          Btn("✏️ Лимиты окна", callback_data="in:lim")),
-        (Btn("✏️ Пауза после исполнения", callback_data="in:cool"),),
+        (Btn("✏️ Пауза после исполнения", callback_data="in:cool"), Btn("⚡ Быстрая защита", callback_data="in:fst")),
         (Btn("🧪 Варианты", callback_data="va"), Btn("🛡 Защита", callback_data="in:grd")),
         (BACK,),
     )
@@ -123,9 +160,13 @@ def settings_markup() -> InlineKeyboardMarkup:
 
 VARIANT_HELP = {
     "A": "стоим на лучшей цене покупки, при спреде ≥2¢ — на тик лучше; обе стороны (как кошелёк 0x2a54…)",
-    "C": "как A, но только сторона-фаворит (цена ≥ 0.50)",
+    "F": "как A, но только сторона-фаворит от 0.60 (без зоны «монетки» 0.50–0.59)",
+    "G": "как A + ⚡ быстрая защита: Binance дёрнулся против стороны — её заявка снимается сразу (≈0.2 с), "
+         "переставляем каждые 0.3 с",
+    "H": "как F + ⚡ быстрая защита",
+    "I": "как G, но сторону не ставим, когда продавцов на лучшей цене заметно больше, чем покупателей",
+    "C": "только сторона-фаворит (цена ≥ 0.50)",
     "E": "как C, но только во второй части окна (прошло ≥ 40%)",
-    "F": "как C, но фаворит от 0.60 (без зоны «монетки» 0.50–0.59)",
     "B": "на тик ниже лучшей цены покупки, обе стороны (в первом тесте — минус)",
     "D": "только аутсайдер (в первом тесте — сильный минус)",
 }
@@ -135,7 +176,7 @@ def variants_text(head: str = "") -> str:
     on = maker.enabled_variants()
     lines = ([head, ""] if head else []) + [
         "🧪 Варианты — параллельные воображаемые боты на одних и тех же рынках, у каждого свои заявки и итог. "
-        "Через неделю оставим лучший.", ""]
+        "Пары для сравнения: A↔G и F↔H (одно правило — без и с ⚡), G↔I (фильтр покупателей).", ""]
     for v, h in VARIANT_HELP.items():
         lines.append(f"{'✅' if v in on else '⏸'} {v} — {h}")
     return "\n".join(lines)
@@ -144,7 +185,7 @@ def variants_text(head: str = "") -> str:
 def variants_markup() -> InlineKeyboardMarkup:
     on = maker.enabled_variants()
     btns = [Btn(("✅ " if v in on else "⏸ ") + v, callback_data=f"vt:{v}") for v in VARIANT_HELP]
-    return _menu(btns[:3], btns[3:], (Btn("◀️ Настройки", callback_data="se"),))
+    return _menu(*[tuple(btns[i:i + 3]) for i in range(0, len(btns), 3)], (Btn("◀️ Настройки", callback_data="se"),))
 
 
 def coins_text(head: str = "") -> str:
@@ -169,8 +210,13 @@ PROMPTS = {
     "w5": "✏️ Окно котирования 5m — например «5:00-1:30» или «300-90».",
     "lim": "✏️ Лимиты на одно окно: акций на сторону и $ на обе стороны, например «40 30».",
     "cool": "✏️ Пауза после исполнения на стороне — секунд для 5m и для 15m, например «30 60». «0 0» — без паузы.",
+    "live": "✏️ 💰 Реальные заявки: акций в заявке (от 5), максимум акций на сторону, максимум $ на окно и стоп по "
+            "убытку за сутки ($), например «5 10 8 10».",
     "grd": "✏️ 🛡 Защита: рывок во сколько ATR, за сколько секунд и на сколько секунд снимать заявки — "
            "например «0.5 3 5». «0» — выключить.",
+    "fst": "✏️ ⚡ Быстрая защита (варианты G, H, I): рывок Binance во сколько ATR, за сколько секунд, на сколько "
+           "секунд снимать сторону и (4-е число, по желанию) доля покупателей для I — например «0.15 1 2 0.4». "
+           "«0» — выключить (тогда G = A, H = F).",
 }
 
 
@@ -181,8 +227,13 @@ def current(kind: str) -> str:
             "w15": f"{mmss(a15)}-{mmss(b15)}", "w5": f"{mmss(a5)}-{mmss(b5)}",
             "lim": f"{rt.get('max_shares'):g} акций, ${rt.get('max_usd'):g}",
             "cool": f"5m {rt.get('cool5'):g} с, 15m {rt.get('cool15'):g} с",
+            "live": (f"{rt.get('live_size'):g} акций, до {rt.get('live_max_shares'):g} на сторону, "
+                     f"${rt.get('live_max_usd'):g} на окно, стоп ${rt.get('live_day_loss'):g}"),
             "grd": (f"{rt.get('guard_atr'):g} ATR за {rt.get('guard_window'):g} с, пауза {rt.get('guard_cooldown'):g} с"
-                    if rt.get("guard_atr") > 0 else "выключена")}.get(kind, "")
+                    if rt.get("guard_atr") > 0 else "выключена"),
+            "fst": (f"{rt.get('fast_atr'):g} ATR за {rt.get('fast_window'):g} с, пауза {rt.get('fast_cool'):g} с, "
+                    f"покупателей для I ≥ {rt.get('imb_min'):g}" if rt.get("fast_atr") > 0 else "выключена")
+            }.get(kind, "")
 
 
 def prompt_text(kind: str) -> str:
@@ -254,6 +305,16 @@ def apply_input(kind: str, text: str) -> str:
         rt.set("cool5", v[0])
         rt.set("cool15", v[1])
         return f"✅ Пауза после исполнения: 5m {v[0]:g} с, 15m {v[1]:g} с."
+    if kind == "live":
+        v = numbers(text)
+        if len(v) < 4:
+            raise ValueError("нужно четыре числа: акций в заявке, акций на сторону, $ на окно, стоп $ за сутки")
+        size, mx, usd, stop = v[:4]
+        if not (5 <= size <= 200 and size <= mx <= 2000 and 1 <= usd <= 5000 and 0 <= stop <= 10000):
+            raise ValueError("заявка от 5 акций, на сторону — не меньше заявки, $ на окно — от 1, стоп — от 0")
+        for k, val in (("live_size", size), ("live_max_shares", mx), ("live_max_usd", usd), ("live_day_loss", stop)):
+            rt.set(k, val)
+        return f"✅ 💰 Заявка {size:g} акций, до {mx:g} на сторону, ${usd:g} на окно, стоп ${stop:g} за сутки."
     if kind == "grd":
         v = numbers(text)
         if not v:
@@ -270,6 +331,23 @@ def apply_input(kind: str, text: str) -> str:
         rt.set("guard_window", win)
         rt.set("guard_cooldown", cool)
         return f"✅ 🛡 Защита: рывок ≥{k:g} ATR за {win:g} с → снимаю заявки на {cool:g} с."
+    if kind == "fst":
+        v = numbers(text)
+        if not v:
+            raise ValueError("нужно число, например «0.15 1 2 0.4», или «0»")
+        if v[0] <= 0:
+            rt.set("fast_atr", 0.0)
+            return "✅ ⚡ Быстрая защита выключена."
+        k = v[0]
+        win = v[1] if len(v) > 1 else rt.get("fast_window")
+        cool = v[2] if len(v) > 2 else rt.get("fast_cool")
+        imb = v[3] if len(v) > 3 else rt.get("imb_min")
+        if not (0.02 <= k <= 5 and 0.2 <= win <= 10 and 0 <= cool <= 60 and 0 <= imb <= 0.9):
+            raise ValueError("ATR — от 0.02 до 5, секунды рывка — от 0.2 до 10, пауза — до 60 с, доля покупателей — 0–0.9")
+        for key, val in (("fast_atr", k), ("fast_window", win), ("fast_cool", cool), ("imb_min", imb)):
+            rt.set(key, val)
+        return (f"✅ ⚡ Быстрая защита: рывок ≥{k:g} ATR за {win:g} с → снимаю сторону на {cool:g} с; "
+                f"I ставит при покупателях ≥ {imb:g}.")
     raise ValueError("неизвестная настройка")
 
 
@@ -277,11 +355,14 @@ def handle_text(text: str) -> tuple[str, InlineKeyboardMarkup]:
     kind = _await.get("kind")
     if not kind:
         return main_text(), main_markup()
+    back = "lv" if kind == "live" else "se"
     try:
         head = apply_input(kind, text)
     except ValueError as exc:
-        return f"⚠️ {exc}\n\n" + prompt_text(kind), _menu((Btn("❌ Отмена", callback_data="se"),))
+        return f"⚠️ {exc}\n\n" + prompt_text(kind), _menu((Btn("❌ Отмена", callback_data=back),))
     _await["kind"] = None
+    if kind == "live":
+        return live_text(head), live_markup()
     return settings_text(head), settings_markup()
 
 
@@ -348,9 +429,35 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
             head = f"✅ Вариант {v} включён."
         rt.set("variants", [x for x in maker.VARIANTS if x in cur])
         return variants_text(head), variants_markup()
+    if cmd == "lv":
+        sub = parts[1] if len(parts) > 1 else ""
+        if sub == "ask":
+            mk = ", ".join(rt.get("live_markets")) or "—"
+            return (f"💰 Точно включить РЕАЛЬНЫЕ заявки? Вариант {rt.get('live_variant')}, рынки {mk}, "
+                    f"{rt.get('live_size'):g} акций в заявке, до ${rt.get('live_max_usd'):g} на окно, "
+                    f"стоп при убытке ${rt.get('live_day_loss'):g} за сутки."), _menu(
+                (Btn("💰 Да, включить", callback_data="lv:on"), Btn("❌ Отмена", callback_data="lv")))
+        if sub == "on":
+            return live_text(await live.enable()), live_markup()
+        if sub == "off":
+            await live.disable("выключено кнопкой")
+            return live_text("⏸ Реальные заявки выключены, заявки сняты."), live_markup()
+        if sub == "var":
+            vs = list(live.LIVE_VARIANTS)
+            cur = rt.get("live_variant")
+            rt.set("live_variant", vs[(vs.index(cur) + 1) % len(vs)] if cur in vs else vs[0])
+            return live_text(), live_markup()
+        if sub == "m" and len(parts) == 4 and parts[2] in ALL_COINS and parts[3] in rt.TFS:
+            m = f"{parts[2]}:{parts[3]}"
+            cur = list(rt.get("live_markets"))
+            cur.remove(m) if m in cur else cur.append(m)
+            rt.set("live_markets", cur)
+            return live_text(), live_markup()
+        return live_text(), live_markup()
     if cmd == "in" and len(parts) == 2 and parts[1] in PROMPTS:
         _await["kind"] = parts[1]
-        return prompt_text(parts[1]), _menu((Btn("❌ Отмена", callback_data="se"),))
+        back = "lv" if parts[1] == "live" else "se"
+        return prompt_text(parts[1]), _menu((Btn("❌ Отмена", callback_data=back),))
     return main_text(), main_markup()
 
 
@@ -432,6 +539,7 @@ def startup_text() -> str:
     if storage.DB_WAS_NEW:
         lines.append(f"⚠️ База создана заново ({settings.DB_PATH}). Чтобы статистика теста не пропадала при деплое, "
                      "подключи постоянный том (Persistent Storage) на /app/data.")
+    lines.append(live.status_line())
     lines.append("/menu — управление, /stats — статистика, /files — файлы.")
     return "\n".join(lines)
 

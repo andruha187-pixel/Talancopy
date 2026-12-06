@@ -3,6 +3,7 @@
 акций, маркаут (что было с ценой после нашей покупки), срабатывания защиты.
 """
 from __future__ import annotations
+import math
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -69,6 +70,29 @@ def marks(s: dict) -> str:
     return ", ".join(parts)
 
 
+def tstat(fills: list[dict]) -> tuple[float | None, int]:
+    """t по окнам: итог $ каждого окна, где вариант покупал (только закрытые окна) → среднее / его ошибка.
+    (None, n) — окон меньше 5 или все итоги одинаковые."""
+    per = defaultdict(float)
+    for f in fills:
+        if f["pnl"] is not None:
+            per[(f["asset"], f["tf"], f["start_ts"])] += f["pnl"]
+    xs = list(per.values())
+    n = len(xs)
+    if n < 5:
+        return None, n
+    mean = sum(xs) / n
+    var = sum((x - mean) ** 2 for x in xs) / (n - 1)
+    if var <= 0:
+        return None, n
+    return mean / math.sqrt(var / n), n
+
+
+def t_part(fills: list[dict]) -> str:
+    t, n = tstat(fills)
+    return f"t {t:+.1f} по {n} окнам" if t is not None else (f"{n} окон" if n else "")
+
+
 def _var(f: dict) -> str:
     return f.get("variant") or "A"
 
@@ -92,24 +116,51 @@ def stats_text(now: float | None = None) -> str:
     on = maker.enabled_variants()
     lines = ["📊 Тест мейкера — без денег, заявки воображаемые.",
              "Варианты работают параллельно на одних и тех же рынках — смотрим, какое правило лучше.", ""]
-    for v in maker.VARIANTS:
+    since = storage.get_setting("schema_since")
+    if since:
+        rows = []
+        for v in maker.VARIANTS:
+            fl = [f for f in byv.get(v, []) if f["ts"] >= float(since)]
+            if v not in on and not fl:
+                continue
+            sm = summarize(fl)
+            parts = [f"{sm['pnl']:+.2f}$" if sm["settled"] else "итога ещё нет"]
+            tp = t_part(fl)
+            if tp:
+                parts.append(tp)
+            if sm["m5w"] > 0:
+                parts.append(f"маркаут 5 с {sm['m5'] / sm['m5w'] * 100:+.2f}¢")
+            rows.append(f"  {v}: " + ", ".join(parts))
+        if rows:
+            label = datetime.fromtimestamp(float(since), tz()).strftime("%d.%m %H:%M")
+            lines += [f"⚔️ С обновления ({label}) — одни и те же окна, сравнивай A↔G, F↔H, G↔I:"] + rows + [
+                "  t выше +2 на 150+ окнах — правило правда зарабатывает; маркаут 5 с ≥ 0 — нас перестали «обстреливать».",
+                ""]
+    off_lines = []
+    for v in ["R"] + list(maker.VARIANTS):
         fv = byv.get(v, [])
-        if not fv and v not in on:
+        if not fv and (v == "R" or v not in on):
             continue
-        lines.append(maker.variant_text(v) + ("" if v in on else " (выключен)"))
+        if v not in on and v != "R":
+            off_lines.append(f"  {v} (выключен), всё время: {line(summarize(fv))}")
+            continue
+        lines.append(maker.variant_text(v))
         if not fv:
             lines.append("  исполнений пока не было")
+        week = [f for f in fv if f["ts"] >= t_week]
         for name, fl in (("сегодня", [f for f in fv if f["ts"] >= t_today]),
-                         ("7 дней", [f for f in fv if f["ts"] >= t_week]), ("всё время", fv)):
+                         ("7 дней", week if len(week) < len(fv) else []), ("всё время", fv)):
             if fl:
                 lines.append(f"  {name}: {line(summarize(fl))}")
         if fv:
             for k, fl in sorted(_by(fv, _market).items()):
                 lines.append(f"  {k}, всё время: {line(summarize(fl))}")
-            m = marks(summarize([f for f in fv if f["ts"] >= t_week]))
+            m = marks(summarize(week))
             if m:
                 lines.append(f"  маркаут 7 дней: {m}")
         lines.append("")
+    if off_lines:
+        lines += ["Выключенные:"] + off_lines + [""]
     old = [v for v in maker.OLD_VARIANTS if byv.get(v)]
     if old:
         lines.append("Первый тест (ночь на 06.12, без паузы после исполнения — с новыми не сравнивать):")
@@ -130,6 +181,10 @@ def stats_text(now: float | None = None) -> str:
     g_day = storage.guards_between(t_today, now + 1)
     g_week = storage.guards_between(t_week, now + 1)
     lines += ["", f"🛡 Защита сняла заявки: сегодня {len(g_day)} раз, за 7 дней {len(g_week)}."]
+    w_day = storage.windows_between(t_today - 900, now + 1)
+    fg = {tf: sum(int(w.get("fast_guards") or 0) for w in w_day if w["tf"] == tf) for tf in ("5m", "15m")}
+    if any(fg.values()):
+        lines.append(f"⚡ Рывков Binance против стороны сегодня: в окнах 5m — {fg['5m']}, 15m — {fg['15m']}.")
     wins = storage.windows_between(t_week - 3600, now + 1)
     quoted = [w for w in wins if (w["quotes"] or 0) > 0]
     if quoted:
@@ -147,11 +202,12 @@ def day_report_text(now: float | None = None) -> str:
     label = datetime.fromtimestamp(a, tz()).strftime("%d.%m.%Y")
     lines = [f"🧪 Мейкер, итог за {label} (тест, без денег):"]
     byd, bya = _by(fl, _var), _by(allf, _var)
-    for v in list(maker.VARIANTS) + list(maker.OLD_VARIANTS):
+    for v in ["R"] + list(maker.VARIANTS) + list(maker.OLD_VARIANTS):
         if v not in byd and v not in bya:
             continue
         lines.append(f"{maker.variant_text(v)}: {line(summarize(byd.get(v, [])))}")
-        lines.append(f"  всё время: {line(summarize(bya.get(v, [])))}")
+        tp = t_part(bya.get(v, []))
+        lines.append(f"  всё время: {line(summarize(bya.get(v, [])))}" + (f"; {tp}" if tp else ""))
     if not fl:
         lines.append("За сутки исполнений не было.")
     lines.append(f"🛡 Защита: {len(storage.guards_between(a, b))} раз.")

@@ -15,12 +15,22 @@ def _coins(raw: str) -> list:
     return [c for c in (a.strip().lower() for a in (raw or "").split(",")) if c in ALL_COINS]
 
 
+def _markets(raw: str) -> list:
+    out = []
+    for part in (raw or "").split(","):
+        if ":" in part:
+            c, t = (x.strip().lower() for x in part.split(":", 1))
+            if c in ALL_COINS and t in TFS:
+                out.append(f"{c}:{t}")
+    return out
+
+
 def _tfs(raw: str) -> list:
     return [t for t in (a.strip().lower() for a in (raw or "").split(",")) if t in TFS]
 
 
-VARIANT_KEYS = "ACEFBD"
-SCHEMA = 2                      # 2 — пауза после исполнения и варианты A/C/E/F (06.12.2026)
+VARIANT_KEYS = "AFGHICEBD"
+SCHEMA = 3                      # 2 — пауза после исполнения (06.12); 3 — быстрые варианты G/H/I (06.12, днём)
 
 
 def _variants(raw: str) -> list:
@@ -47,9 +57,20 @@ def defaults() -> dict:
         "guard_atr": float(settings.GUARD_MOVE_ATR),
         "guard_window": float(settings.GUARD_WINDOW_SEC),
         "guard_cooldown": float(settings.GUARD_COOLDOWN_SEC),
+        "fast_atr": float(settings.FAST_GUARD_ATR),
+        "fast_window": float(settings.FAST_WINDOW_SEC),
+        "fast_cool": float(settings.FAST_COOLDOWN_SEC),
+        "imb_min": float(settings.IMB_MIN),
         "cool5": float(settings.MAKER5_COOLDOWN_SEC),
         "cool15": float(settings.MAKER15_COOLDOWN_SEC),
         "cross_fill": bool(settings.MAKER_CROSS_FILL),
+        "live_on": bool(settings.LIVE_ON),
+        "live_variant": (settings.LIVE_VARIANT or "H").strip().upper()[:1] or "H",
+        "live_markets": _markets(settings.LIVE_MARKETS) or ["btc:5m"],
+        "live_size": float(settings.LIVE_SIZE),
+        "live_max_shares": float(settings.LIVE_MAX_SHARES),
+        "live_max_usd": float(settings.LIVE_MAX_USD),
+        "live_day_loss": float(settings.LIVE_DAY_LOSS),
     }
 
 
@@ -102,12 +123,22 @@ def cooldown(tf: str) -> float:
     return float(get("cool15") if tf == "15m" else get("cool5"))
 
 
-def migrate(now: float) -> bool:
-    """Переход на SCHEMA 2: исполнения первого теста (без паузы) — в отдельные варианты A1/B1/C1/D1, чтобы не
-    смешивать со вторым; варианты и паузы — новые по умолчанию. True — если что-то перенесли."""
-    if storage.get_setting("schema") == SCHEMA:
-        return False
+def migrate(now: float) -> str:
+    """Обновление схемы. 1→2: исполнения первого теста (без паузы) — в отдельные варианты A1/B1/C1/D1, варианты и
+    паузы — новые по умолчанию. 2→3: включить новые варианты (G, H, I), остальное не трогать.
+    Возвращает текст для стартового сообщения ("" — ничего не менялось)."""
+    cur = storage.get_setting("schema")
+    if cur == SCHEMA:
+        return ""
     c = storage.conn()
+    if cur == 2:
+        storage.set_setting("schema", SCHEMA)
+        storage.set_setting("schema_since", now)
+        reset_cache()
+        set("variants", ["A", "F", "G", "H", "I"])      # явно — даже если в Coolify задан старый MAKER_VARIANTS
+        return ("⚡ Обновление теста v4: добавлены быстрые варианты G (как A), H (как F) и I (как G, но не ставит "
+                "сторону, когда продавцов на лучшей цене заметно больше) — снимают заявку стороны сразу после рывка "
+                "Binance против неё. A и F остались как были — для сравнения. C и E выключены (история в 📊 сохранилась).")
     moved = c.execute("SELECT COUNT(*) FROM mk_fills WHERE variant IN ('A','B','C','D')").fetchone()[0]
     c.execute("UPDATE mk_fills SET variant = variant || '1' WHERE variant IN ('A','B','C','D')")
     storage.set_setting("schema", SCHEMA)
@@ -116,7 +147,10 @@ def migrate(now: float) -> bool:
         storage.set_setting("rt:" + k, None)
         c.execute("DELETE FROM bot_settings WHERE key=?", ("rt:" + k,))
     reset_cache()
-    return bool(moved)
+    if not moved:
+        return ""
+    return ("🔄 Обновление теста: после исполнения на стороне — пауза (5m 30 с, 15m 60 с), «продавец в стакане» "
+            "больше не считается исполнением. Результаты первого теста — в 📊 отдельно (A1–D1).")
 
 
 def window(tf: str) -> tuple[int, int]:

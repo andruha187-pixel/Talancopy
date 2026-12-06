@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS mk_fills (
     ts REAL NOT NULL, variant TEXT, asset TEXT, tf TEXT, start_ts INTEGER, side TEXT, price REAL, shares REAL,
     usd REAL,
     t_left REAL, how TEXT, queue_before REAL, bid REAL, ask REAL, opp_bid REAL, opp_ask REAL,
-    cl_price REAL, strike REAL, atr REAL, bn_price REAL, mark5 REAL, mark30 REAL, won INTEGER, pnl REAL
+    cl_price REAL, strike REAL, atr REAL, bn_price REAL, mark5 REAL, mark30 REAL, won INTEGER, pnl REAL,
+    imb REAL, bn_mv1 REAL, bn_mv3 REAL
 );
 CREATE INDEX IF NOT EXISTS idx_mkf_ts ON mk_fills(ts);
 CREATE INDEX IF NOT EXISTS idx_mkf_win ON mk_fills(asset, tf, start_ts);
@@ -50,13 +51,24 @@ CREATE TABLE IF NOT EXISTS mk_guard (
     ts REAL, asset TEXT, move REAL, atr REAL, source TEXT, until_ts REAL
 );
 CREATE INDEX IF NOT EXISTS idx_mkg_ts ON mk_guard(ts);
+CREATE TABLE IF NOT EXISTS mk_live (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL, kind TEXT, slug TEXT, side TEXT, order_id TEXT, price REAL, size REAL, note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_mkl_ts ON mk_live(ts);
+CREATE TABLE IF NOT EXISTS mk_redeem (
+    slug TEXT PRIMARY KEY, condition_id TEXT, status TEXT, tries INTEGER DEFAULT 0, ts REAL, note TEXT
+);
 """
 
 WINDOW_FIELDS = ("end_ts", "slug", "strike", "cl_end", "outcome", "gamma_outcome", "quotes", "moves", "guards",
-                 "fills", "by_var", "settled_ts", "path")
+                 "fills", "by_var", "settled_ts", "path", "fast_guards")
 FILL_FIELDS = ("ts", "variant", "asset", "tf", "start_ts", "side", "price", "shares", "usd", "t_left", "how", "queue_before",
                "bid", "ask", "opp_bid", "opp_ask", "cl_price", "strike", "atr", "bn_price", "mark5", "mark30",
-               "won", "pnl")
+               "won", "pnl", "imb", "bn_mv1", "bn_mv3")
+# Колонки, добавленные после первых версий: база на постоянном томе получает их при старте
+ADDED_COLUMNS = {"mk_fills": (("imb", "REAL"), ("bn_mv1", "REAL"), ("bn_mv3", "REAL")),
+                 "mk_windows": (("fast_guards", "INTEGER DEFAULT 0"),)}
 
 
 def init_db(path: str | None = None) -> None:
@@ -73,6 +85,11 @@ def init_db(path: str | None = None) -> None:
     if path != ":memory:":
         _conn.execute("PRAGMA journal_mode=WAL")
     _conn.executescript(SCHEMA)
+    for table, cols in ADDED_COLUMNS.items():
+        have = {r[1] for r in _conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for name, typ in cols:
+            if name not in have:
+                _conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
 
 
 def conn() -> sqlite3.Connection:
@@ -190,9 +207,28 @@ def guards_between(t0: float, t1: float) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def live_event(ts: float, kind: str, slug: str = "", side: str = "", order_id: str = "", price=None, size=None,
+               note: str = "") -> None:
+    """💰 Журнал реальных заявок: поставил / снял / исполнилась / отказ биржи / ошибка / вкл-выкл."""
+    conn().execute("INSERT INTO mk_live(ts, kind, slug, side, order_id, price, size, note) VALUES(?,?,?,?,?,?,?,?)",
+                   (ts, kind, slug, side, order_id, price, size, note[:500]))
+
+
+def redeem_get(slug: str) -> dict | None:
+    row = conn().execute("SELECT * FROM mk_redeem WHERE slug=?", (slug,)).fetchone()
+    return dict(row) if row else None
+
+
+def redeem_set(slug: str, condition_id: str | None, status: str, note: str = "", ts: float | None = None) -> None:
+    conn().execute("INSERT INTO mk_redeem(slug, condition_id, status, tries, ts, note) VALUES(?,?,?,1,?,?) "
+                   "ON CONFLICT(slug) DO UPDATE SET condition_id=COALESCE(excluded.condition_id, condition_id), "
+                   "status=excluded.status, tries=tries+1, ts=excluded.ts, note=excluded.note",
+                   (slug, condition_id, status, ts or time.time(), note[:300]))
+
+
 def table_rows(table: str, since_ts: float = 0.0) -> tuple[list[str], list[tuple]]:
     """Для выгрузки: колонки и строки таблицы (по времени ts / start_ts не раньше since_ts)."""
-    if table not in ("mk_windows", "mk_fills", "mk_orders", "mk_guard"):
+    if table not in ("mk_windows", "mk_fills", "mk_orders", "mk_guard", "mk_live", "mk_redeem"):
         raise ValueError(table)
     col = "start_ts" if table == "mk_windows" else "ts"
     cur = conn().execute(f"SELECT * FROM {table} WHERE {col}>=? ORDER BY id", (since_ts,))

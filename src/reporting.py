@@ -9,7 +9,9 @@
   paths.csv    — путь окна каждые REC_STEP_SEC секунд: [секунд до конца, bid Up, ask Up, bid Down,
                  ask Down, объём bid Up, объём ask Up, Chainlink, Binance, ATR, наша заявка Up, наша Down];
   orders.csv   — заявки, снятые 🛡 защитой (обычные постановки и перестановки — счётчиками в windows.csv);
-  guard.csv    — срабатывания 🛡 защиты.
+  guard.csv    — срабатывания 🛡 защиты;
+  live.csv     — 💰 журнал реальных заявок: поставил / снял / исполнилась / отказ биржи / ошибка / вкл-выкл;
+  redeem.csv   — погашение выигрыша по окнам.
 Раз в сутки (REPORT_HOUR:05 по REPORT_TZ) — сообщение с итогом прошедших суток.
 """
 from __future__ import annotations
@@ -63,6 +65,8 @@ def build_files(now: float | None = None) -> list[str]:
                                          "AND start_ts>=? ORDER BY start_ts", (int(now - PATH_DAYS * 86400),)))
         _write(z, "orders.csv", c.execute("SELECT * FROM mk_orders ORDER BY id"))
         _write(z, "guard.csv", c.execute("SELECT * FROM mk_guard ORDER BY id"))
+        _write(z, "live.csv", c.execute("SELECT * FROM mk_live ORDER BY id"))
+        _write(z, "redeem.csv", c.execute("SELECT * FROM mk_redeem ORDER BY ts"))
     return [path]
 
 
