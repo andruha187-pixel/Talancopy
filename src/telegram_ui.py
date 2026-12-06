@@ -61,7 +61,8 @@ def rule_text() -> str:
         "Варианты: " + ("; ".join(maker.variant_text(v) for v in on) if on else "ни одного (🧪 в ⚙️)"),
         f"Заявка: {rt.get('size'):g} акций на сторону (Up и Down), цена {rt.get('min_price'):.2f}–{rt.get('max_price'):.2f}, "
         f"перебивать на тик при спреде ≥2¢: {'✅' if rt.get('improve') else '⏸'}",
-        f"Лимит окна: {rt.get('max_shares'):g} акций на сторону, ${rt.get('max_usd'):g} на обе",
+        f"Лимит окна: {rt.get('max_shares'):g} акций на сторону, ${rt.get('max_usd'):g} на обе; "
+        f"пауза после исполнения: 5m {rt.get('cool5'):g} с, 15m {rt.get('cool15'):g} с",
         f"Когда: 15m — с {mmss(a15)} до {mmss(b15)} до конца; 5m — с {mmss(a5)} до {mmss(b5)}",
         f"🛡 Защита: {guard}",
     ])
@@ -114,16 +115,19 @@ def settings_markup() -> InlineKeyboardMarkup:
         (Btn("✏️ Окно 15m", callback_data="in:w15"), Btn("✏️ Окно 5m", callback_data="in:w5")),
         (Btn(("✅" if rt.get("improve") else "⏸") + " Перебивать на тик", callback_data="imp"),
          Btn("✏️ Лимиты окна", callback_data="in:lim")),
+        (Btn("✏️ Пауза после исполнения", callback_data="in:cool"),),
         (Btn("🧪 Варианты", callback_data="va"), Btn("🛡 Защита", callback_data="in:grd")),
         (BACK,),
     )
 
 
 VARIANT_HELP = {
-    "A": "стоим на лучшей цене покупки, при спреде ≥2¢ — на тик лучше; обе стороны",
-    "B": "на тик ниже лучшей цены покупки: исполняемся реже, но дешевле; обе стороны",
+    "A": "стоим на лучшей цене покупки, при спреде ≥2¢ — на тик лучше; обе стороны (как кошелёк 0x2a54…)",
     "C": "как A, но только сторона-фаворит (цена ≥ 0.50)",
-    "D": "как A, но только аутсайдер (цена < 0.50)",
+    "E": "как C, но только во второй части окна (прошло ≥ 40%)",
+    "F": "как C, но фаворит от 0.60 (без зоны «монетки» 0.50–0.59)",
+    "B": "на тик ниже лучшей цены покупки, обе стороны (в первом тесте — минус)",
+    "D": "только аутсайдер (в первом тесте — сильный минус)",
 }
 
 
@@ -139,8 +143,8 @@ def variants_text(head: str = "") -> str:
 
 def variants_markup() -> InlineKeyboardMarkup:
     on = maker.enabled_variants()
-    return _menu(tuple(Btn(("✅ " if v in on else "⏸ ") + v, callback_data=f"vt:{v}") for v in VARIANT_HELP),
-                 (Btn("◀️ Настройки", callback_data="se"),))
+    btns = [Btn(("✅ " if v in on else "⏸ ") + v, callback_data=f"vt:{v}") for v in VARIANT_HELP]
+    return _menu(btns[:3], btns[3:], (Btn("◀️ Настройки", callback_data="se"),))
 
 
 def coins_text(head: str = "") -> str:
@@ -164,6 +168,7 @@ PROMPTS = {
            "(мин:сек) или в секундах «900-240».",
     "w5": "✏️ Окно котирования 5m — например «5:00-1:30» или «300-90».",
     "lim": "✏️ Лимиты на одно окно: акций на сторону и $ на обе стороны, например «40 30».",
+    "cool": "✏️ Пауза после исполнения на стороне — секунд для 5m и для 15m, например «30 60». «0 0» — без паузы.",
     "grd": "✏️ 🛡 Защита: рывок во сколько ATR, за сколько секунд и на сколько секунд снимать заявки — "
            "например «0.5 3 5». «0» — выключить.",
 }
@@ -175,6 +180,7 @@ def current(kind: str) -> str:
     return {"size": f"{rt.get('size'):g}", "price": f"{rt.get('min_price'):.2f}-{rt.get('max_price'):.2f}",
             "w15": f"{mmss(a15)}-{mmss(b15)}", "w5": f"{mmss(a5)}-{mmss(b5)}",
             "lim": f"{rt.get('max_shares'):g} акций, ${rt.get('max_usd'):g}",
+            "cool": f"5m {rt.get('cool5'):g} с, 15m {rt.get('cool15'):g} с",
             "grd": (f"{rt.get('guard_atr'):g} ATR за {rt.get('guard_window'):g} с, пауза {rt.get('guard_cooldown'):g} с"
                     if rt.get("guard_atr") > 0 else "выключена")}.get(kind, "")
 
@@ -241,6 +247,13 @@ def apply_input(kind: str, text: str) -> str:
         rt.set("max_shares", v[0])
         rt.set("max_usd", v[1])
         return f"✅ Лимиты окна: {v[0]:g} акций на сторону, ${v[1]:g} на обе."
+    if kind == "cool":
+        v = numbers(text)
+        if len(v) < 2 or not (0 <= v[0] <= 300 and 0 <= v[1] <= 900):
+            raise ValueError("нужно два числа: для 5m (0–300 с) и для 15m (0–900 с)")
+        rt.set("cool5", v[0])
+        rt.set("cool15", v[1])
+        return f"✅ Пауза после исполнения: 5m {v[0]:g} с, 15m {v[1]:g} с."
     if kind == "grd":
         v = numbers(text)
         if not v:

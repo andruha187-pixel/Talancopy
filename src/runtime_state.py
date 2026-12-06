@@ -19,8 +19,13 @@ def _tfs(raw: str) -> list:
     return [t for t in (a.strip().lower() for a in (raw or "").split(",")) if t in TFS]
 
 
+VARIANT_KEYS = "ACEFBD"
+SCHEMA = 2                      # 2 — пауза после исполнения и варианты A/C/E/F (06.12.2026)
+
+
 def _variants(raw: str) -> list:
-    return [v for v in "ABCD" if v in [x.strip().upper() for x in (raw or "").split(",")]]
+    want = [x.strip().upper() for x in (raw or "").split(",")]
+    return [v for v in VARIANT_KEYS if v in want]
 
 
 def defaults() -> dict:
@@ -42,6 +47,9 @@ def defaults() -> dict:
         "guard_atr": float(settings.GUARD_MOVE_ATR),
         "guard_window": float(settings.GUARD_WINDOW_SEC),
         "guard_cooldown": float(settings.GUARD_COOLDOWN_SEC),
+        "cool5": float(settings.MAKER5_COOLDOWN_SEC),
+        "cool15": float(settings.MAKER15_COOLDOWN_SEC),
+        "cross_fill": bool(settings.MAKER_CROSS_FILL),
     }
 
 
@@ -88,6 +96,27 @@ def set(key: str, value) -> None:  # noqa: A001 — как в боте 2
         value = list(value)
     vals[key] = value
     storage.set_setting("rt:" + key, value)
+
+
+def cooldown(tf: str) -> float:
+    return float(get("cool15") if tf == "15m" else get("cool5"))
+
+
+def migrate(now: float) -> bool:
+    """Переход на SCHEMA 2: исполнения первого теста (без паузы) — в отдельные варианты A1/B1/C1/D1, чтобы не
+    смешивать со вторым; варианты и паузы — новые по умолчанию. True — если что-то перенесли."""
+    if storage.get_setting("schema") == SCHEMA:
+        return False
+    c = storage.conn()
+    moved = c.execute("SELECT COUNT(*) FROM mk_fills WHERE variant IN ('A','B','C','D')").fetchone()[0]
+    c.execute("UPDATE mk_fills SET variant = variant || '1' WHERE variant IN ('A','B','C','D')")
+    storage.set_setting("schema", SCHEMA)
+    storage.set_setting("schema_since", now)
+    for k in ("variants", "cool5", "cool15", "cross_fill"):
+        storage.set_setting("rt:" + k, None)
+        c.execute("DELETE FROM bot_settings WHERE key=?", ("rt:" + k,))
+    reset_cache()
+    return bool(moved)
 
 
 def window(tf: str) -> tuple[int, int]:

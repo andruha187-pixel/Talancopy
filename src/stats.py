@@ -110,6 +110,12 @@ def stats_text(now: float | None = None) -> str:
             if m:
                 lines.append(f"  маркаут 7 дней: {m}")
         lines.append("")
+    old = [v for v in maker.OLD_VARIANTS if byv.get(v)]
+    if old:
+        lines.append("Первый тест (ночь на 06.12, без паузы после исполнения — с новыми не сравнивать):")
+        for v in old:
+            lines.append(f"  {v}: {line(summarize(byv[v]))}")
+        lines.append("")
     if allf:
         lines.append("По дням, итог $:")
         for d in range(6, -1, -1):
@@ -141,7 +147,7 @@ def day_report_text(now: float | None = None) -> str:
     label = datetime.fromtimestamp(a, tz()).strftime("%d.%m.%Y")
     lines = [f"🧪 Мейкер, итог за {label} (тест, без денег):"]
     byd, bya = _by(fl, _var), _by(allf, _var)
-    for v in maker.VARIANTS:
+    for v in list(maker.VARIANTS) + list(maker.OLD_VARIANTS):
         if v not in byd and v not in bya:
             continue
         lines.append(f"{maker.variant_text(v)}: {line(summarize(byd.get(v, [])))}")

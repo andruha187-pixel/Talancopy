@@ -2,25 +2,28 @@
 🧪 Мейкер (тест без денег): держим лимитные заявки на покупку сторон рынков Up/Down
 и считаем, какие из них исполнились бы и сколько бы это принесло.
 
-Несколько вариантов сразу. На одних и тех же рынках и одних и тех же данных параллельно
-работают независимые «воображаемые боты» — у каждого свои заявки, исполнения и итог.
-Так за неделю видно, какое правило лучше, без риска:
-  A — на лучшей цене покупки (при спреде ≥ 2 тика — на тик лучше), обе стороны;
-  B — на тик ниже лучшей покупки (исполняемся реже, но дешевле), обе стороны;
+Несколько вариантов сразу. На одних и тех же рынках и данных параллельно работают независимые
+«воображаемые боты» — у каждого свои заявки, исполнения и итог:
+  A — на лучшей цене покупки (при спреде ≥ 2 тика — на тик лучше), обе стороны (как кошелёк 0x2a54…);
   C — как A, только сторона-фаворит (цена ≥ 0.50);
-  D — как A, только аутсайдер (цена < 0.50).
+  E — как C, но только во второй части окна (прошло ≥ 40% окна);
+  F — как C, но фаворит от 0.60 (без зоны «монетки» 0.50–0.59);
+  B — на тик ниже лучшей и D — только аутсайдер: были в первом тесте (ночь на 06.12), оба в минусе,
+      по умолчанию выключены.
 
-Общие правила (кнопками ⚙️): размер заявки, пределы цены, окно котирования (15m: 15:00 → 4:00
-до конца, 5m: 5:00 → 1:30), лимиты окна (акций на сторону, $ на обе) — у каждого варианта свои,
-переставляем не чаще раза в MAKER_REQUOTE_SEC, заявка «встаёт» через MAKER_LATENCY_SEC
+Общие правила (кнопками ⚙️): размер заявки, пределы цены, окно котирования (15m: 15:00 → 4:00 до конца,
+5m: 5:00 → 1:30), лимиты окна (акций на сторону, $ на обе) — у каждого варианта свои; после исполнения
+на стороне — пауза (5m 30 с, 15m 60 с), чтобы покупки шли по всему окну, а не кончались лимитом в первую
+минуту; переставляем не чаще раза в MAKER_REQUOTE_SEC; заявка «встаёт» через MAKER_LATENCY_SEC
 (задержка сети) и встаёт В КОНЕЦ очереди на своей цене.
 
 Когда заявка исполнилась бы (консервативно):
   - сделка на рынке ниже нашей цены — продавец прошёл через наш уровень: исполнены на объём сделки;
   - сделка ровно по нашей цене — сначала съедается очередь перед нами, потом мы;
-  - в стакане появился продавец по нашей цене или дешевле — он бы продал нам;
   - очередь перед нами только уменьшается: отмены считаем позади нас; уровень стал меньше
-    нашей очереди — очередь = уровень.
+    нашей очереди — очередь = уровень;
+  - «продавец встал в стакане по нашей цене» — по умолчанию НЕ считаем: если мы перебили цену, а
+    продажа опустилась до нашей, чаще это другой мейкер, и в жизни сделки не было бы (MAKER_CROSS_FILL).
 Сделки по токену Down переводим в цену Up (1 − p): стаканы Up и Down зеркальные.
 
 🛡 Защита: цена монеты (Binance, иначе Chainlink) за guard_window секунд прошла
@@ -46,11 +49,15 @@ log = logging.getLogger("maker")
 DUR = {"5m": 300, "15m": 900}
 SIDES = ("Up", "Down")
 VARIANTS = {
-    "A": dict(name="лучшая цена покупки", offset=0, improve=True, sides="both"),
-    "B": dict(name="на тик ниже лучшей", offset=-1, improve=False, sides="both"),
+    "A": dict(name="лучшая цена покупки, обе стороны", offset=0, improve=True, sides="both"),
     "C": dict(name="только фаворит", offset=0, improve=True, sides="fav"),
+    "E": dict(name="фаворит во второй части окна", offset=0, improve=True, sides="fav", min_elapsed=0.4),
+    "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
+    "B": dict(name="на тик ниже лучшей", offset=-1, improve=False, sides="both"),
     "D": dict(name="только аутсайдер", offset=0, improve=True, sides="dog"),
 }
+# Первый тест (ночь на 06.12, без паузы после исполнения) — в статистике отдельно
+OLD_VARIANTS = {"A1": "A первого теста", "B1": "B первого теста", "C1": "C первого теста", "D1": "D первого теста"}
 EPS = 1e-9
 MIN_ORDER = 5.0                 # минимум биржи — 5 акций
 PREFETCH_SEC = 75               # рынок следующего окна ищем заранее
@@ -63,7 +70,9 @@ MARKOUTS = (5, 30)
 
 
 def variant_text(v: str) -> str:
-    return f"{v} — {VARIANTS[v]['name']}"
+    if v in VARIANTS:
+        return f"{v} — {VARIANTS[v]['name']}"
+    return f"{v} — {OLD_VARIANTS.get(v, 'старый вариант')} (без паузы после исполнения)"
 
 
 @dataclass
@@ -93,6 +102,7 @@ class Win:
     orders: dict = field(default_factory=lambda: {k: None for k in _keys()})
     pos: dict = field(default_factory=lambda: {k: [0.0, 0.0] for k in _keys()})     # [акций, $]
     last_move: dict = field(default_factory=lambda: {k: 0.0 for k in _keys()})
+    last_fill: dict = field(default_factory=lambda: {k: 0.0 for k in _keys()})
     quotes: int = 0
     moves: int = 0
     guards: int = 0
@@ -166,6 +176,7 @@ def add_window(asset: str, tf: str, start: int, up_token: str, down_token: str) 
         if k in w.pos:
             w.pos[k][0] += f["shares"] or 0.0
             w.pos[k][1] += f["usd"] or 0.0
+            w.last_fill[k] = max(w.last_fill[k], f["ts"] or 0.0)
         w.fills += 1
     return w
 
@@ -240,13 +251,16 @@ def desired_price(w: Win, side: str, now: float, variant: str = "A") -> float | 
     mid = (bid + ask) / 2
     if (spec["sides"] == "fav" and mid < 0.5 - EPS) or (spec["sides"] == "dog" and mid >= 0.5 - EPS):
         return None
+    if spec.get("min_elapsed") and (now - w.start) < spec["min_elapsed"] * DUR[w.tf]:
+        return None
     price = bid + spec["offset"] * tick
     if spec["improve"] and rt.get("improve") and ask - bid >= 2 * tick - EPS:
         price = bid + tick
     price = round(round(price / tick) * tick, 6)
     if price >= ask - EPS:                      # только мейкер: не пересекаем продажу
         return None
-    if not (rt.get("min_price") - EPS <= price <= rt.get("max_price") + EPS):
+    lo = max(rt.get("min_price"), spec.get("min_price") or 0.0)
+    if not (lo - EPS <= price <= rt.get("max_price") + EPS):
         return None
     return price
 
@@ -319,6 +333,8 @@ def manage(w: Win, now: float) -> None:
                 cancel(w, key, "нет цены или лимит", now)
             continue
         if o is None:
+            if now - w.last_fill[key] < rt.cooldown(w.tf):      # пауза после исполнения на этой стороне
+                continue
             place(w, key, price, size, now, moved=False)
         elif abs(o.price - price) > EPS and now - w.last_move[key] >= float(settings.MAKER_REQUOTE_SEC):
             cancel(w, key, "переставляю", now)
@@ -349,6 +365,7 @@ def fill(w: Win, key: tuple, shares: float, how: str, now: float, queue_before: 
     if q <= EPS:
         return 0.0
     o.size -= q
+    w.last_fill[key] = now
     usd = round(q * o.price, 6)
     w.pos[key][0] += q
     w.pos[key][1] += usd
@@ -411,7 +428,9 @@ def on_trade(asset_id: str, price: float, size: float, side: str, server_ms, rec
 
 
 def check_cross(w: Win, now: float) -> None:
-    """Продавец встал по нашей цене или дешевле — в жизни он продал бы нам."""
+    """Продавец встал по нашей цене или дешевле — в жизни он продал бы нам (только если включено cross_fill)."""
+    if not rt.get("cross_fill"):
+        return
     for key in _keys():
         o = w.orders.get(key)
         if o is None or o.active_at > now:
