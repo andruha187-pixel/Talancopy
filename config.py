@@ -47,9 +47,10 @@ class Settings:
     # Рынки: 5m и/или 15m
     MAKER_TFS: str = os.getenv("MAKER_TFS", "5m,15m")
     MAKER_ON: bool = _get_bool("MAKER_ON", True)
-    # Какие варианты правила считать параллельно (A — лучшая цена покупки, B — на тик ниже, C — только фаворит,
-    # D — только аутсайдер); у каждого свои воображаемые заявки и свой итог
-    MAKER_VARIANTS: str = os.getenv("MAKER_VARIANTS", "A,B,C,D")
+    # Какие варианты правила считать параллельно (у каждого свои воображаемые заявки и свой итог):
+    # A — лучшая цена покупки, обе стороны; C — только фаворит; E — фаворит во второй части окна;
+    # F — фаворит от 0.60; B (на тик ниже) и D (только аутсайдер) — были в первом тесте, оба в минусе
+    MAKER_VARIANTS: str = os.getenv("MAKER_VARIANTS", "A,C,E,F")
 
     # --- Заявка ---
     # Акций в одной заявке (минимум биржи — 5). На каждую сторону (Up и Down) — одна заявка за раз.
@@ -69,6 +70,13 @@ class Settings:
     MAKER5_TO_SEC: int = _get_int("MAKER5_TO_SEC", 90)
     # Переставлять заявку не чаще раза в N секунд; новая заявка «встаёт» через MAKER_LATENCY_SEC (задержка сети)
     MAKER_REQUOTE_SEC: float = _get_float("MAKER_REQUOTE_SEC", 1.0)
+    # Пауза после исполнения на этой стороне, секунд: чтобы покупки шли по всему окну, а не упирались
+    # в лимит в первую минуту (у кошелька 0x2a54… ~3 исполнения на рынок 5m)
+    MAKER5_COOLDOWN_SEC: float = _get_float("MAKER5_COOLDOWN_SEC", 30.0)
+    MAKER15_COOLDOWN_SEC: float = _get_float("MAKER15_COOLDOWN_SEC", 60.0)
+    # «Продавец в стакане по нашей цене» считать исполнением? Если мы перебили цену, а продажа опустилась
+    # до нашей — чаще это другой мейкер со «только мейкер» заявкой, и в жизни сделки не было бы. По умолчанию — нет.
+    MAKER_CROSS_FILL: bool = _get_bool("MAKER_CROSS_FILL", False)
     MAKER_LATENCY_SEC: float = _get_float("MAKER_LATENCY_SEC", 0.3)
     MAKER_LOOP_SEC: float = _get_float("MAKER_LOOP_SEC", 0.25)
 
