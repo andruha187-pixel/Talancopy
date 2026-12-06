@@ -19,7 +19,8 @@ from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from config import ALL_COINS, settings
-from src import atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, reporting, runtime_state as rt, stats, storage
+from src import (atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, reporting, runtime_state as rt, speed,
+                 stats, storage)
 
 log = logging.getLogger("telegram")
 
@@ -105,7 +106,8 @@ def main_markup() -> InlineKeyboardMarkup:
     onoff = Btn("⏸ Пауза", callback_data="on") if rt.get("on") else Btn("▶️ Включить", callback_data="on")
     return _menu((Btn("📊 Статистика", callback_data="sta"), Btn("📤 Файлы", callback_data="fx")),
                  (Btn("⚙️ Настройки", callback_data="se"), onoff),
-                 (Btn("💰 Реальные деньги", callback_data="lv"), Btn("🔄 Обновить", callback_data="m")))
+                 (Btn("💰 Реальные деньги", callback_data="lv"), Btn("📶 Скорость", callback_data="sp")),
+                 (Btn("🔄 Обновить", callback_data="m"),))
 
 
 def live_text(head: str = "") -> str:
@@ -387,6 +389,13 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
         _await["kind"] = None
     if cmd == "sta":
         return stats.stats_text(), _menu((Btn("🔄 Обновить", callback_data="sta"), BACK))
+    if cmd == "sp":
+        try:
+            res = await speed.ping_clob()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Замер скорости: %s", exc)
+            res = None
+        return speed.text(res, live.latency_text()), _menu((Btn("🔄 Замерить ещё", callback_data="sp"), BACK))
     if cmd == "fx":
         try:
             n = await reporting.send_files(send_document)
