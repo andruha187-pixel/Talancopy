@@ -119,7 +119,7 @@ def stats_text(now: float | None = None) -> str:
     since = storage.get_setting("schema_since")
     if since:
         rows = []
-        for v in maker.VARIANTS:
+        for v in list(maker.VARIANTS) + ["R"]:
             fl = [f for f in byv.get(v, []) if f["ts"] >= float(since)]
             if v not in on and not fl:
                 continue
@@ -133,7 +133,7 @@ def stats_text(now: float | None = None) -> str:
             rows.append(f"  {v}: " + ", ".join(parts))
         if rows:
             label = datetime.fromtimestamp(float(since), tz()).strftime("%d.%m %H:%M")
-            lines += [f"⚔️ С обновления ({label}) — одни и те же окна, сравнивай A↔G, G↔I, I↔J, I↔K:"] + rows + [
+            lines += [f"⚔️ С обновления ({label}) — одни и те же окна, сравнивай A↔G, G↔I, I↔J, I↔K, S↔R:"] + rows + [
                 "  t выше +2 на 150+ окнах — правило правда зарабатывает; маркаут 5 с ≥ 0 — нас перестали «обстреливать».",
                 ""]
     off_lines = []

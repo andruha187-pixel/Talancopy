@@ -29,8 +29,8 @@ def _tfs(raw: str) -> list:
     return [t for t in (a.strip().lower() for a in (raw or "").split(",")) if t in TFS]
 
 
-VARIANT_KEYS = "AGIJKFHCEBD"
-SCHEMA = 4                      # 2 — пауза после исполнения (06.12); 3 — быстрые G/H/I (06.12); 4 — J, K (06.12, вечер)
+VARIANT_KEYS = "AGIJKSFHCEBD"
+SCHEMA = 5                      # 2 — пауза (06.12); 3 — быстрые G/H/I; 4 — J, K; 5 — тень реала S (07.12)
 
 
 def _variants(raw: str) -> list:
@@ -131,11 +131,22 @@ def migrate(now: float) -> str:
     if cur == SCHEMA:
         return ""
     c = storage.conn()
+    if cur == 4:
+        storage.set_setting("schema", SCHEMA)
+        storage.set_setting("schema_since", now)
+        reset_cache()
+        on = [v for v in get("variants") if v != "S"]
+        set("variants", on + ["S"])
+        return ("🧪 Обновление v6: реальные заявки снимаются быстрее (сверка исполнения больше не мешает снятию, "
+                "рывок во время постановки снимает заявку сразу после неё), бот меряет задержки биржи. Новый "
+                "вариант S — тень реала: правило реального варианта, его лимиты ($8 на окно) и настоящие "
+                "задержки биржи. Сравниваем S с R: если они совпадут — тест стал честным. Выигрыши реала "
+                "бот больше не пытается забрать сам — забирай на сайте (Claim).")
     if cur in (2, 3):
         storage.set_setting("schema", SCHEMA)
         storage.set_setting("schema_since", now)
         reset_cache()
-        set("variants", ["A", "G", "I", "J", "K"])      # явно — даже если в Coolify задан старый MAKER_VARIANTS
+        set("variants", ["A", "G", "I", "J", "K", "S"])   # явно — даже если в Coolify задан старый MAKER_VARIANTS
         if storage.get_setting("rt:live_variant") in (None, "H", "C"):    # реал не перенастраивали — на лидера I
             set("live_variant", "I")
         return ("🧪 Обновление теста v5: I — лидер, он остаётся. Добавлены J (как I, но ⚡ в 3 раза чувствительнее: "

@@ -57,6 +57,7 @@ VARIANTS = {
               fast_scale=1 / 3),
     "K": dict(name="как I, но ставим, только когда покупателей на лучшей цене явно больше (≥70%)", offset=0,
               improve=True, sides="both", fast=True, imb=True, imb_min=0.70),
+    "S": dict(name="тень реала: правило реального варианта, его лимиты и настоящие задержки биржи", shadow=True),
     "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
     "H": dict(name="как F, но быстрый ⚡", offset=0, improve=True, sides="fav", min_price=0.60, fast=True),
     "C": dict(name="только фаворит", offset=0, improve=True, sides="fav"),
@@ -80,6 +81,8 @@ MARKOUTS = (5, 30)
 def variant_text(v: str) -> str:
     if v == "R":
         return f"R — 💰 реальные деньги (вариант {rt.get('live_variant')})"
+    if v in VARIANTS and is_shadow(v):
+        return f"{v} — тень реала: правило {live_variant()}, лимиты реала, задержки биржи как у реала"
     if v in VARIANTS:
         return f"{v} — {VARIANTS[v]['name']}"
     return f"{v} — {OLD_VARIANTS.get(v, 'старый вариант')} (без паузы после исполнения)"
@@ -97,8 +100,30 @@ class Order:
     cancel_at: float | None = None      # снятие отправлено: до этого момента заявку ещё могут исполнить
 
 
+def is_shadow(v: str) -> bool:
+    return bool(VARIANTS.get(v, {}).get("shadow"))
+
+
+def live_variant() -> str:
+    """Правило, которое повторяет реал (и его тень S)."""
+    v = rt.get("live_variant")
+    return v if v in VARIANTS and not is_shadow(v) else "I"
+
+
+def spec(v: str) -> dict:
+    """Правило варианта; у тени реала S — правило реального варианта."""
+    s = VARIANTS[v]
+    if s.get("shadow"):
+        return {**VARIANTS[live_variant()], "name": s["name"], "shadow": True}
+    return s
+
+
 def is_fast(v: str) -> bool:
-    return bool(VARIANTS.get(v, {}).get("fast"))
+    return v in VARIANTS and bool(spec(v).get("fast"))
+
+
+def live_markets() -> set:
+    return {tuple(m.split(":", 1)) for m in rt.get("live_markets")}
 
 
 def _alive(o: Order | None, now: float) -> bool:
@@ -151,6 +176,8 @@ _seen_trades: dict[tuple, float] = {}
 _markouts: list = []                        # (когда, id исполнения, ключ окна, сторона, цена, через сколько)
 _tasks: set = set()
 threat_hooks: list = []         # fn(окно, сторона, время, варианты) — ⚡ рывок Binance против стороны (реал)
+# Задержки биржи для тени реала S (от решения до ответа биржи): по умолчанию из настроек, потом — намеренные реалом
+shadow_lat = {"place": float(settings.SHADOW_PLACE_LAT), "cancel": float(settings.SHADOW_CANCEL_LAT)}
 counters = {"trades": 0, "fills": 0, "since": time.time()}
 
 
@@ -163,6 +190,7 @@ def reset() -> None:
     _wins.clear(); _token_map.clear(); _discovery.clear(); _pending.clear()
     _guard_until.clear(); _seen_trades.clear(); _markouts.clear()
     counters.update(trades=0, fills=0, since=_now())
+    shadow_lat.update(place=float(settings.SHADOW_PLACE_LAT), cancel=float(settings.SHADOW_CANCEL_LAT))
 
 
 def window_start(tf: str, now: float) -> int:
@@ -283,7 +311,7 @@ def desired_price(w: Win, side: str, now: float, variant: str = "A", own_bid: fl
         return None
     bid, _bsz, ask, _asz = book_stream.top_of_book(token)
     tick = book_stream.tick_size(token) or 0.01
-    spec = VARIANTS[variant]
+    spec = globals()["spec"](variant)
     mid = (bid + ask) / 2
     if (spec["sides"] == "fav" and mid < 0.5 - EPS) or (spec["sides"] == "dog" and mid >= 0.5 - EPS):
         return None
@@ -314,17 +342,25 @@ def imbalance(token: str, own_bid: float = 0.0) -> float:
 
 def imb_min(v: str) -> float:
     """Порог доли покупателей варианта: свой (K) или общий из настроек (I, J)."""
-    th = VARIANTS[v].get("imb_min")
+    th = spec(v).get("imb_min")
     return float(rt.get("imb_min")) if th is None else float(th)
 
 
 def fast_k(v: str) -> float:
     """Порог ⚡ варианта в ATR: общий из настроек × множитель варианта (J — в 3 раза чувствительнее)."""
-    return float(rt.get("fast_atr")) * float(VARIANTS[v].get("fast_scale", 1.0))
+    return float(rt.get("fast_atr")) * float(spec(v).get("fast_scale", 1.0))
 
 
-def order_size(w: Win, side: str, variant: str = "A") -> float:
-    """Сколько акций ставить с учётом лимитов окна варианта. Меньше минимума биржи — 0."""
+def order_size(w: Win, side: str, variant: str = "A", price: float | None = None) -> float:
+    """Сколько акций ставить с учётом лимитов окна варианта. Меньше минимума биржи — 0.
+    Тень реала S — с лимитами реала и тем же расчётом, что у реальных заявок."""
+    if is_shadow(variant):
+        size = min(float(rt.get("live_size")), float(rt.get("live_max_shares")) - w.pos[(variant, side)][0])
+        room = float(rt.get("live_max_usd")) - w.cost(variant)
+        if price:
+            size = min(size, math.floor(room / price + 1e-9))
+        size = float(math.floor(size + 1e-9))
+        return size if size >= MIN_ORDER - EPS else 0.0
     size = float(rt.get("size"))
     size = min(size, float(rt.get("max_shares")) - w.pos[(variant, side)][0])
     if w.cost(variant) >= float(rt.get("max_usd")) - EPS:
@@ -347,9 +383,10 @@ def cancel(w: Win, key: tuple, note: str, now: float | None = None) -> None:
         return
     _log_order(w, o, "cancel", note, now)
     w.orders[key] = None
-    lat = float(settings.MAKER_CANCEL_LATENCY_SEC)
+    sh = is_shadow(o.variant)
+    lat = float(shadow_lat["cancel"] if sh else settings.MAKER_CANCEL_LATENCY_SEC)
     now = _now() if now is None else now
-    if is_fast(o.variant) and lat > 0 and o.active_at <= now:
+    if (is_fast(o.variant) or sh) and lat > 0 and o.active_at <= now:
         o.cancel_at = now + lat
         w.dying.append(o)
 
@@ -368,8 +405,8 @@ def cancel_all(asset: str | None = None, note: str = "") -> None:
 def place(w: Win, key: tuple, price: float, size: float, now: float, moved: bool) -> Order:
     v, side = key
     queue = book_stream.level_size(w.tokens[side], "bid", price)     # встаём в конец очереди на этой цене
-    o = Order(variant=v, side=side, price=price, size=size, queue=queue, placed=now,
-              active_at=now + float(settings.MAKER_LATENCY_SEC))
+    lat = shadow_lat["place"] if is_shadow(v) else settings.MAKER_LATENCY_SEC
+    o = Order(variant=v, side=side, price=price, size=size, queue=queue, placed=now, active_at=now + float(lat))
     w.orders[key] = o
     w.last_move[key] = now
     if moved:
@@ -384,16 +421,17 @@ def manage(w: Win, now: float) -> None:
     """Поставить / переставить / снять заявки окна (по всем вариантам)."""
     active = (w.asset, w.tf) in enabled_markets() and in_zone(w, now) and not guarded(w.asset, now)
     on_vars = enabled_variants()
+    lm = live_markets()
     for key in _keys():
         v, side = key
         o = w.orders.get(key)
-        if not active or v not in on_vars:
+        if not active or v not in on_vars or (is_shadow(v) and (w.asset, w.tf) not in lm):
             if o is not None:
                 cancel(w, key, "окно котирования закончилось" if active is False and now >= w.start else "выключено",
                        now)
             continue
         price = desired_price(w, side, now, v)
-        size = order_size(w, side, v) if price is not None else 0.0
+        size = order_size(w, side, v, price) if price is not None else 0.0
         if price is None or size <= 0:
             if o is not None:
                 cancel(w, key, "нет цены или лимит", now)
@@ -402,7 +440,10 @@ def manage(w: Win, now: float) -> None:
             if o is not None:
                 cancel(w, key, "⚡ рывок против стороны", now)
             continue
-        requote = float(settings.FAST_REQUOTE_SEC if is_fast(v) else settings.MAKER_REQUOTE_SEC)
+        if is_shadow(v):
+            requote = float(settings.LIVE_FAST_REQUOTE_SEC if is_fast(v) else settings.LIVE_REQUOTE_SEC)
+        else:
+            requote = float(settings.FAST_REQUOTE_SEC if is_fast(v) else settings.MAKER_REQUOTE_SEC)
         if o is None:
             if now - w.last_fill[key] < rt.cooldown(w.tf):      # пауза после исполнения на этой стороне
                 continue

@@ -14,8 +14,11 @@
   - при старте и при появлении окна снимаем свои старые заявки в его токенах;
   - конец окна котирования, защита, пауза, выключение — заявки снимаются; не снялась (сеть) —
     повторяем, пока не снимется;
-  - исполнение сверяем по самой заявке (size_matched) раз в ~1 с и обязательно после снятия;
-  - выигрыш после итога окна погашается (redeem) автоматически.
+  - исполнение сверяем по самой заявке (size_matched) раз в ~0.5 с — в фоне, снятию это не мешает;
+    после снятия — обязательно (тоже в фоне: новая заявка при перестановке не ждёт сверки старой);
+  - рывок или конец условий, пока заявка ещё ставится, — снимаем сразу, как только биржа вернёт её номер;
+  - задержки биржи (постановка, снятие) меряем и показываем; тень реала S в тесте живёт с ними же;
+  - выигрыш забирается вручную на сайте (Claim); автопогашение — LIVE_REDEEM=true (нужен Relayer API key).
 Исполнения пишутся в базу как вариант «R» и видны в 📊 рядом с тестом того же варианта —
 так сравниваем реальность с моделью.
 """
@@ -23,7 +26,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import statistics
 import time
+from collections import deque
 from dataclasses import dataclass
 
 from config import settings
@@ -63,8 +68,13 @@ _loaded: set = set()
 _cleaned: set = set()
 _notified: set = set()
 _tasks: set = set()
-state = {"hb_id": "", "hb_last": 0.0, "errors": 0, "last_error": "", "last_slow": 0.0, "balance": None,
-         "balance_ts": 0.0}
+_polling: set = set()                   # сверка исполнения в полёте (снятию не мешает)
+_placing: set = set()                   # постановка в полёте
+_cancel_asap: dict = {}                 # ключ -> причина: снять, как только постановка вернёт номер
+_nf: dict = {}                          # номер заявки -> сколько раз подряд биржа её «не знает»
+_lat = {k: deque(maxlen=200) for k in ("place", "cancel", "check")}
+state = {"hb_id": "", "hb_last": 0.0, "hb_busy": False, "errors": 0, "last_error": "", "last_slow": 0.0,
+         "balance": None, "balance_ts": 0.0}
 _notify = None
 
 
@@ -87,11 +97,14 @@ def _now() -> float:
 
 def reset() -> None:
     """Для тестов."""
-    for d in (_orders, _pos, _last_fill, _backoff):
+    for d in (_orders, _pos, _last_fill, _backoff, _cancel_asap, _nf):
         d.clear()
-    for s in (_busy, _loaded, _cleaned, _notified):
+    for s in (_busy, _loaded, _cleaned, _notified, _polling, _placing):
         s.clear()
-    state.update(hb_id="", hb_last=0.0, errors=0, last_error="", last_slow=0.0, balance=None, balance_ts=0.0)
+    for q in _lat.values():
+        q.clear()
+    state.update(hb_id="", hb_last=0.0, hb_busy=False, errors=0, last_error="", last_slow=0.0, balance=None,
+                 balance_ts=0.0)
 
 
 def is_on() -> bool:
@@ -118,6 +131,41 @@ def _err(where: str, exc) -> None:
     state["last_error"] = f"{where}: {exc}"[:300]
     log.warning("💰 %s: %s", where, exc)
     storage.live_event(_now(), "error", note=f"{where}: {exc}")
+
+
+def _not_found(exc) -> bool:
+    return getattr(exc, "status", None) == 404 or "not found" in str(exc).lower()
+
+
+def _would_cross(exc_or_text) -> bool:
+    t = str(exc_or_text).lower()
+    return "cross" in t and ("post-only" in t or "post only" in t or "post_only" in t)
+
+
+def _lat_add(kind: str, sec: float) -> None:
+    """Задержка биржи (от решения до ответа). Медианы — в тень реала S и в базу (переживают перезапуск)."""
+    if sec < 0 or sec > 30:
+        return
+    q = _lat[kind]
+    q.append(sec)
+    if kind in ("place", "cancel") and len(q) >= 5:
+        med = statistics.median(q)
+        maker.shadow_lat[kind] = med
+        if len(q) % 10 == 0:
+            storage.set_setting("lat:" + kind, round(med, 3))
+
+
+def lat_median(kind: str) -> float | None:
+    q = _lat[kind]
+    return statistics.median(q) if q else None
+
+
+def load_latency() -> None:
+    """Задержки, намеренные в прошлых запусках, — в тень реала S."""
+    for kind in ("place", "cancel"):
+        v = storage.get_setting("lat:" + kind)
+        if v is not None:
+            maker.shadow_lat[kind] = float(v)
 
 
 # ----------------------------------------------------------------- позиции ----
@@ -177,36 +225,50 @@ def wanted(w, side: str, now: float, has_order: bool) -> tuple[float | None, flo
 
 # ------------------------------------------------------------------ заявки ----
 
-async def _place(w, side: str, price: float, size: float) -> None:
+async def _place(w, side: str, price: float, size: float, t_dec: float | None = None) -> None:
     key = (w.key, side)
     _busy.add(key)
-    now = _now()
+    _placing.add(key)
+    t0 = t_dec if t_dec is not None else _now()
     try:
         c = await pm_client.get_client()
         resp = await c.place_limit_order(token_id=w.tokens[side], price=f"{price:.4f}".rstrip("0").rstrip("."),
                                          size=f"{size:g}", side="BUY", post_only=True)
+        t1 = _now()
         oid = pm_client.field(resp, "order_id")
         ok = pm_client.field(resp, "ok")
         if oid and ok is not False:
+            _lat_add("place", t1 - t0)
             _orders[key] = LOrder(key=key, slug=w.slug, token=w.tokens[side], side=side, price=price, size=size,
-                                  oid=str(oid), placed=now)
-            storage.live_event(now, "place", w.slug, side, str(oid), price, size)
+                                  oid=str(oid), placed=t1, checked=t1)
+            storage.live_event(t0, "place", w.slug, side, str(oid), price, size, f"⏱{t1 - t0:.2f}")
             state["errors"] = 0
+            reason = _cancel_asap.pop(key, None)
+            if reason:                          # пока ставили — рывок или условия кончились: снимаем сразу
+                _placing.discard(key)
+                await _cancel(key, reason, t_dec=t1)
             return
         code = str(pm_client.field(resp, "code", "unknown"))
         msg = str(pm_client.field(resp, "message", ""))
-        storage.live_event(now, "reject", w.slug, side, "", price, size, f"{code}: {msg}")
+        storage.live_event(t0, "reject", w.slug, side, "", price, size, f"{code}: {msg}")
         if code == "not_enough_balance":
             await disable("на кошельке не хватает денег на заявку")
-        elif code == "post_only_would_cross":
-            _backoff[key] = now + 1.0                 # цена ушла — поставим на следующем шаге
+        elif code == "post_only_would_cross" or _would_cross(msg):
+            _backoff[key] = t1 + 1.0                  # цена ушла — поставим на следующем шаге
         else:
-            _backoff[key] = now + 5.0
+            _backoff[key] = t1 + 5.0
             _err("отказ биржи", f"{code}: {msg}")
     except Exception as exc:  # noqa: BLE001
-        _backoff[key] = now + 5.0
-        _err("заявка", exc)
+        now = _now()
+        if _would_cross(exc):                        # SDK бросает исключение вместо отказа — это не ошибка
+            _backoff[key] = now + 1.0
+            storage.live_event(t0, "reject", w.slug, side, "", price, size, "post-only: пересекла бы стакан")
+        else:
+            _backoff[key] = now + 5.0
+            _err("заявка", exc)
     finally:
+        _placing.discard(key)
+        _cancel_asap.pop(key, None)
         _busy.discard(key)
 
 
@@ -241,44 +303,64 @@ def _record_fill(o: LOrder, q: float) -> None:
             maker._markouts.append((now + dt, fid, wkey, side, o.price, dt))
 
 
-async def _cancel(key: tuple, reason: str) -> bool:
-    """Снять заявку и забрать исполнение, случившееся до снятия. False — не снялась (повторим)."""
+async def _cancel(key: tuple, reason: str, t_dec: float | None = None) -> bool:
+    """Снять заявку. Как только биржа подтвердила снятие — заявка убрана (можно ставить новую), а исполнение,
+    случившееся до снятия, досверяем в фоне. False — снять не получилось (сеть), повторим."""
     o = _orders.get(key)
     if o is None:
         return True
     _busy.add(key)
-    now = _now()
+    t0 = t_dec if t_dec is not None else _now()
     try:
         c = await pm_client.get_client()
         try:
             await c.cancel_order(order_id=o.oid)
-        except Exception as exc:  # noqa: BLE001 — уже исполнена/снята или сеть: решит сверка ниже
-            log.debug("Снятие %s: %s", o.oid, exc)
-        try:
-            status = await _refresh(o)
         except Exception as exc:  # noqa: BLE001
-            if getattr(exc, "status", None) == 404:     # биржа такой заявки не знает — снимать нечего
-                status = "CANCELED"
-            else:
-                raise
-        if status and status not in DONE_STATUSES and o.matched < o.size - 1e-9:
-            _backoff[key] = now + 2.0
-            _err("снятие", f"заявка {o.oid} всё ещё {status}")
-            return False
-        _orders.pop(key, None)
-        storage.live_event(now, "cancel", o.slug, o.side, o.oid, o.price, max(0.0, o.size - o.matched), reason)
+            if not _not_found(exc):
+                _backoff[key] = _now() + 1.0
+                _err("снятие", exc)
+                return False
+        t1 = _now()
+        _lat_add("cancel", t1 - t0)
+        if _orders.get(key) is o:
+            _orders.pop(key, None)
+        storage.live_event(t0, "cancel", o.slug, o.side, o.oid, o.price, max(0.0, o.size - o.matched),
+                           f"{reason} ⏱{t1 - t0:.2f}")
+        _spawn(_final_check(o))
         return True
-    except Exception as exc:  # noqa: BLE001
-        _backoff[key] = now + 2.0
-        _err("снятие", exc)
-        return False
     finally:
         _busy.discard(key)
 
 
-async def _replace(w, side: str, price: float) -> None:
+async def _final_check(o: LOrder, tries: int = 0) -> None:
+    """После снятия: забрать исполнение, случившееся до него; если заявка всё ещё живая — снимать снова."""
+    if tries:
+        await asyncio.sleep(1.0)
+    try:
+        status = await _refresh(o)
+    except Exception as exc:  # noqa: BLE001
+        if _not_found(exc):
+            return
+        if tries < 5:
+            _spawn(_final_check(o, tries + 1))
+        else:
+            _err("сверка после снятия", exc)
+        return
+    if status and status not in DONE_STATUSES and o.matched < o.size - 1e-9:
+        if tries < 5:
+            try:
+                c = await pm_client.get_client()
+                await c.cancel_order(order_id=o.oid)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Повторное снятие %s: %s", o.oid, exc)
+            _spawn(_final_check(o, tries + 1))
+        else:
+            _err("снятие", f"заявка {o.oid} всё ещё {status}")
+
+
+async def _replace(w, side: str, price: float, t_dec: float | None = None) -> None:
     key = (w.key, side)
-    if await _cancel(key, "переставляю"):
+    if await _cancel(key, "переставляю", t_dec=t_dec):
         p, size = wanted(w, side, _now(), has_order=True)       # переставляем — пауза после исполнения не мешает
         if p is not None and size >= MIN_ORDER:
             await _place(w, side, p, size)
@@ -328,9 +410,10 @@ async def enable() -> str:
 # ------------------------------------------------------------- пульс биржи ----
 
 async def heartbeat(now: float) -> None:
-    if not settings.LIVE_HEARTBEAT or now - state["hb_last"] < 5.0:
+    if not settings.LIVE_HEARTBEAT or now - state["hb_last"] < 5.0 or state["hb_busy"]:
         return
     state["hb_last"] = now
+    state["hb_busy"] = True
     try:
         c = await pm_client.get_client()
         r = await c.send_order_heartbeat(heartbeat_id=state["hb_id"])
@@ -342,6 +425,8 @@ async def heartbeat(now: float) -> None:
             state["hb_last"] = 0.0
         else:
             _err("пульс", exc)
+    finally:
+        state["hb_busy"] = False
 
 
 # ---------------------------------------------------------- итоги и погашение ----
@@ -432,12 +517,40 @@ def on_threat(w, side: str, now: float, variants=None) -> None:
     if variants is not None and variant() not in variants:
         return
     key = (w.key, side)
-    if key in _orders and key not in _busy:
+    if key in _placing:                 # ещё ставится — снимем, как только биржа вернёт номер
+        _cancel_asap[key] = "⚡ рывок против стороны"
+    elif key in _orders and key not in _busy:
         _busy.add(key)
         try:
-            _spawn(_cancel(key, "⚡ рывок против стороны"))
+            _spawn(_cancel(key, "⚡ рывок против стороны", t_dec=now))
         except RuntimeError:            # нет цикла (тесты без asyncio)
             _busy.discard(key)
+
+
+async def _poll(key: tuple, o: LOrder) -> None:
+    """Сверка исполнения в фоне. «Не найдена» в первые секунды — биржа ещё не завела заявку, это не ошибка;
+    не найдена 3 раза подряд и дольше 5 с — заявки на бирже нет, убираем."""
+    _polling.add(key)
+    t0 = _now()
+    try:
+        status = await _refresh(o)
+        _lat_add("check", _now() - t0)
+        _nf.pop(o.oid, None)
+        if (o.matched >= o.size - 1e-9 or (status and status in DONE_STATUSES)) and _orders.get(key) is o:
+            _orders.pop(key, None)
+    except Exception as exc:  # noqa: BLE001
+        o.checked = _now()
+        if _not_found(exc):
+            n = _nf[o.oid] = _nf.get(o.oid, 0) + 1
+            if n >= 3 and _now() - o.placed > 5.0 and _orders.get(key) is o:
+                _orders.pop(key, None)
+                _nf.pop(o.oid, None)
+                storage.live_event(_now(), "lost", o.slug, o.side, o.oid, o.price, max(0.0, o.size - o.matched),
+                                   "биржа не знает такую заявку — убрал")
+        else:
+            _err("сверка исполнения", exc)
+    finally:
+        _polling.discard(key)
 
 
 async def step(now: float) -> None:
@@ -445,7 +558,7 @@ async def step(now: float) -> None:
         if _orders:
             await cancel_everything("реальные заявки выключены")
         return
-    await heartbeat(now)
+    _spawn(heartbeat(now))
     requote = float(settings.LIVE_FAST_REQUOTE_SEC if maker.is_fast(variant()) else settings.LIVE_REQUOTE_SEC)
     for w in list(maker._wins.values()):
         if now < w.start or (w.asset, w.tf) not in markets():
@@ -456,6 +569,10 @@ async def step(now: float) -> None:
             _spawn(_clean_tokens(w))
         for side in maker.SIDES:
             key = (w.key, side)
+            if key in _placing:                     # ставится: если условия уже кончились — снимем сразу после
+                if wanted(w, side, now, has_order=True)[0] is None:
+                    _cancel_asap.setdefault(key, "условия закончились")
+                continue
             if key in _busy or _backoff.get(key, 0.0) > now:
                 continue
             o = _orders.get(key)
@@ -463,30 +580,22 @@ async def step(now: float) -> None:
             if o is None:
                 if price is not None:
                     _busy.add(key)
-                    _spawn(_place(w, side, price, size))
+                    _spawn(_place(w, side, price, size, t_dec=now))
             elif price is None:
                 _busy.add(key)
-                _spawn(_cancel(key, "условия закончились"))
+                _spawn(_cancel(key, "условия закончились", t_dec=now))
             elif abs(o.price - price) > EPS and now - o.placed >= requote:
                 _busy.add(key)
-                _spawn(_replace(w, side, price))
+                _spawn(_replace(w, side, price, t_dec=now))
     for key in list(_orders):
         if key[0] not in maker._wins and key not in _busy:
             _busy.add(key)
-            _spawn(_cancel(key, "окно закончилось"))
+            _spawn(_cancel(key, "окно закончилось", t_dec=now))
     for key, o in list(_orders.items()):
-        if key in _busy or now - o.checked < float(settings.LIVE_POLL_SEC):
+        if key in _busy or key in _polling or now - o.checked < float(settings.LIVE_POLL_SEC):
             continue
-        _busy.add(key)
-        try:
-            status = await _refresh(o)
-            if o.matched >= o.size - 1e-9 or (status and status in DONE_STATUSES):
-                _orders.pop(key, None)
-        except Exception as exc:  # noqa: BLE001
-            _err("сверка исполнения", exc)
-            o.checked = now
-        finally:
-            _busy.discard(key)
+        o.checked = now
+        _spawn(_poll(key, o))
     await check_day_loss(now)
 
 
@@ -500,6 +609,7 @@ async def slow(now: float) -> None:
 async def run_forever() -> None:
     if on_threat not in maker.threat_hooks:
         maker.threat_hooks.append(on_threat)
+    load_latency()
     while True:
         now = _now()
         try:
@@ -514,12 +624,30 @@ async def run_forever() -> None:
 
 # ------------------------------------------------------------------ тексты ----
 
+def won_today(now: float) -> float:
+    """Выигрыш реала за сутки (акций победившей стороны = $ к получению на сайте)."""
+    return sum(f["shares"] for f in storage.fills_between(stats.day_start(now), now + 1)
+               if f["variant"] == LIVE_VARIANT_KEY and f["won"] == 1)
+
+
+def latency_text() -> str:
+    pl, ca = lat_median("place"), lat_median("cancel")
+    if pl is None and ca is None:
+        return ""
+    return ("⏱ биржа: заявка " + (f"{pl:.2f} с" if pl is not None else "—") + ", снятие "
+            + (f"{ca:.2f} с" if ca is not None else "—"))
+
+
 def status_line(now: float | None = None) -> str:
     now = _now() if now is None else now
     if not is_on():
         return "💰 Реальные заявки: выключены"
     live = ", ".join(f"{o.side} {o.price:.2f}×{o.size - o.matched:g}" for o in _orders.values()) or "сейчас нет"
     mk = ", ".join(f"{a.upper()} {t}" for a, t in sorted(markets()))
+    won = won_today(now)
+    lt = latency_text()
     return (f"💰 Реальные заявки: ✅ вариант {variant()} на {mk}, {rt.get('live_size'):g} акц.; "
             f"в стакане: {live}; за сутки {day_pnl(now):+.2f}$"
+            + (f"; к получению на сайте (Claim) за сутки ${won:.2f}" if won > 0 else "")
+            + (f"\n{lt}" if lt else "")
             + (f"\n⚠️ последняя ошибка: {state['last_error']}" if state["errors"] else ""))
