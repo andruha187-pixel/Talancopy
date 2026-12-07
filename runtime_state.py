@@ -1,0 +1,214 @@
+"""
+Настройки, которые меняются кнопками в Telegram. Стартовые значения — из config
+(переменные окружения); изменённые хранятся в базе (bot_settings, ключи «rt:…»)
+и переживают перезапуск, если база на постоянном томе.
+"""
+from __future__ import annotations
+
+from config import ALL_COINS, settings
+from src import storage
+
+TFS = ("5m", "15m")
+
+
+def _coins(raw: str) -> list:
+    return [c for c in (a.strip().lower() for a in (raw or "").split(",")) if c in ALL_COINS]
+
+
+def _markets(raw: str) -> list:
+    out = []
+    for part in (raw or "").split(","):
+        if ":" in part:
+            c, t = (x.strip().lower() for x in part.split(":", 1))
+            if c in ALL_COINS and t in TFS:
+                out.append(f"{c}:{t}")
+    return out
+
+
+def _tfs(raw: str) -> list:
+    return [t for t in (a.strip().lower() for a in (raw or "").split(",")) if t in TFS]
+
+
+VARIANT_KEYS = "AGIJKLSFHCEBD"
+SCHEMA = 9                      # 2 — пауза (06.12); 3 — быстрые G/H/I; 4 — J, K; 5 — тень реала S; 6 — L, реал J;
+                                # 7 — реал не видит себя в стакане (v6.5); 8 — точное время исполнений (v6.6);
+                                # 9 — гонка потоков (v6.7)
+
+
+def _variants(raw: str) -> list:
+    want = [x.strip().upper() for x in (raw or "").split(",")]
+    return [v for v in VARIANT_KEYS if v in want]
+
+
+def defaults() -> dict:
+    return {
+        "on": bool(settings.MAKER_ON),
+        "variants": _variants(settings.MAKER_VARIANTS) or ["A"],
+        "coins": _coins(settings.MAKER_COINS) or ["btc"],
+        "tfs": _tfs(settings.MAKER_TFS) or list(TFS),
+        "size": float(settings.MAKER_SIZE),
+        "min_price": float(settings.MAKER_MIN_PRICE),
+        "max_price": float(settings.MAKER_MAX_PRICE),
+        "improve": bool(settings.MAKER_IMPROVE),
+        "max_shares": float(settings.MAKER_MAX_SHARES),
+        "max_usd": float(settings.MAKER_MAX_USD),
+        "w15_from": int(settings.MAKER15_FROM_SEC),
+        "w15_to": int(settings.MAKER15_TO_SEC),
+        "w5_from": int(settings.MAKER5_FROM_SEC),
+        "w5_to": int(settings.MAKER5_TO_SEC),
+        "guard_atr": float(settings.GUARD_MOVE_ATR),
+        "guard_window": float(settings.GUARD_WINDOW_SEC),
+        "guard_cooldown": float(settings.GUARD_COOLDOWN_SEC),
+        "fast_atr": float(settings.FAST_GUARD_ATR),
+        "fast_window": float(settings.FAST_WINDOW_SEC),
+        "fast_cool": float(settings.FAST_COOLDOWN_SEC),
+        "imb_min": float(settings.IMB_MIN),
+        "cool5": float(settings.MAKER5_COOLDOWN_SEC),
+        "cool15": float(settings.MAKER15_COOLDOWN_SEC),
+        "cross_fill": bool(settings.MAKER_CROSS_FILL),
+        "live_on": bool(settings.LIVE_ON),
+        "live_variant": (settings.LIVE_VARIANT or "J").strip().upper()[:1] or "J",
+        "live_markets": _markets(settings.LIVE_MARKETS) or ["btc:5m"],
+        "live_size": float(settings.LIVE_SIZE),
+        "live_max_shares": float(settings.LIVE_MAX_SHARES),
+        "live_max_usd": float(settings.LIVE_MAX_USD),
+        "live_day_loss": float(settings.LIVE_DAY_LOSS),
+    }
+
+
+_cache: dict | None = None
+
+
+def _load() -> dict:
+    global _cache
+    if _cache is None:
+        vals = defaults()
+        for k in list(vals):
+            v = storage.get_setting("rt:" + k)
+            if v is not None:
+                vals[k] = v
+        _cache = vals
+    return _cache
+
+
+def reset_cache() -> None:
+    global _cache
+    _cache = None
+
+
+def get(key: str):
+    return _load()[key]
+
+
+def all_values() -> dict:
+    return dict(_load())
+
+
+def set(key: str, value) -> None:  # noqa: A001 — как в боте 2
+    vals = _load()
+    if key not in vals:
+        raise KeyError(key)
+    base = defaults()[key]
+    if isinstance(base, bool):
+        value = bool(value)
+    elif isinstance(base, int):
+        value = int(value)
+    elif isinstance(base, float):
+        value = float(value)
+    elif isinstance(base, list):
+        value = list(value)
+    vals[key] = value
+    storage.set_setting("rt:" + key, value)
+
+
+def cooldown(tf: str) -> float:
+    return float(get("cool15") if tf == "15m" else get("cool5"))
+
+
+def migrate(now: float) -> str:
+    """Обновление схемы. 1→: исполнения первого теста (без паузы) — в отдельные варианты A1/B1/C1/D1, варианты и
+    паузы — новые по умолчанию. 2/3→4: включить варианты v5 (A, G, I, J, K), реал — на I, если его не меняли.
+    Возвращает текст для стартового сообщения ("" — ничего не менялось)."""
+    cur = storage.get_setting("schema")
+    if cur == SCHEMA:
+        return ""
+    c = storage.conn()
+    if cur == 8:
+        storage.set_setting("schema", SCHEMA)
+        return ("🧪 Обновление v6.7: гонка потоков 🏁 — бот слушает фьючерсы Binance, лучшую цену спота и фьючерсов, "
+                "Coinbase и стакан Polymarket и на каждом рывке BTC меряет, кто принёс его первым и на сколько "
+                "миллисекунд раньше спота Binance (по нему сейчас защита ⚡). На заявки не влияет — только замер. "
+                "Итог — в 📶 Скорость, подробности — race.csv в 📤. Реал можно не включать: дай поработать 2–3 часа "
+                "и пришли 📤.")
+    if cur == 7:
+        storage.set_setting("schema", SCHEMA)
+        return ("🧪 Обновление v6.6: реал узнаёт о своих исполнениях из потока биржи — через десятки миллисекунд, "
+                "а не сверкой раз в 0.5 с, поэтому время покупок и маркаут реала теперь точные. У каждой покупки "
+                "записано, когда она случилась относительно постановки и решения снять, у каждого снятия — какое "
+                "именно условие кончилось (в 💰 — «🧾 снимали за 10 мин»). Исправлено: если заявка исполнялась, пока "
+                "её снятие ждало очереди, сторона могла замолчать до конца окна. Включи реал на час и пришли 📤.")
+    if cur == 6:
+        storage.set_setting("schema", SCHEMA)
+        storage.set_setting("schema_since", now)
+        return ("🧪 Обновление v6.5: нашёл, почему реал хуже своей тени S, — он видел в стакане сам себя. Перебил "
+                "цену на тик — его заявка одна на лучшей покупке, «чужих покупателей 0» → снимал её через 0.04 с и "
+                "через 0.4 с ставил снова (482 постановки за час, в стакане — 3% времени, исполнения — почти только "
+                "в худшие моменты). Тест так не может: бумажных заявок в стакане нет. Теперь реал решает по стакану "
+                "без своих заявок, а в 💰 видно, сколько заявка стоит в стакане. Тень S берёт задержки биржи со "
+                "всем разбросом, а не медианой. Реал не включится, если Polymarket ограничивает страну сервера (📶). "
+                "Блок ⚔️ считает с этого момента: смотрим, идёт ли R вровень с S.")
+    if cur == 5:
+        storage.set_setting("schema", SCHEMA)
+        storage.set_setting("schema_since", now)
+        reset_cache()
+        on = [v for v in get("variants") if v not in ("G", "L")]
+        set("variants", [v for v in VARIANT_KEYS if v in on + ["L"]])
+        if storage.get_setting("rt:live_variant") in (None, "I", "H", "C"):
+            set("live_variant", "J")
+        return ("🧪 Обновление v6.2: ночью лидер — J (как I, но ⚡ чувствительнее): с 22:10 +3.9% на BTC 5m, после "
+                "его покупок цена растёт на 1.0¢ за 5 с. Реал и его тень S теперь повторяют J. Реал реагирует на "
+                "изменение стакана мгновенно, а не раз в 0.2 с. Новый вариант L — J + покупателей ≥70%. "
+                "G выключен (⚡ без фильтра почти ничего не даёт), его история в 📊 осталась.")
+    if cur == 4:
+        storage.set_setting("schema", SCHEMA)
+        storage.set_setting("schema_since", now)
+        reset_cache()
+        on = [v for v in get("variants") if v not in ("G", "L", "S")]
+        set("variants", [v for v in VARIANT_KEYS if v in on + ["L", "S"]])
+        if storage.get_setting("rt:live_variant") in (None, "I", "H", "C"):
+            set("live_variant", "J")
+        return ("🧪 Обновление v6: реальные заявки снимаются быстрее (сверка исполнения больше не мешает снятию, "
+                "рывок во время постановки снимает заявку сразу после неё), бот меряет задержки биржи. Новый "
+                "вариант S — тень реала: правило реального варианта, его лимиты ($8 на окно) и настоящие "
+                "задержки биржи. Сравниваем S с R: если они совпадут — тест стал честным. Выигрыши реала "
+                "бот больше не пытается забрать сам — забирай на сайте (Claim). Реал и S повторяют J (лидер ночи), "
+                "реал реагирует на стакан мгновенно; новый вариант L — J + покупателей ≥70%; G выключен.")
+    if cur in (2, 3):
+        storage.set_setting("schema", SCHEMA)
+        storage.set_setting("schema_since", now)
+        reset_cache()
+        set("variants", ["A", "I", "J", "K", "L", "S"])   # явно — даже если в Coolify задан старый MAKER_VARIANTS
+        if storage.get_setting("rt:live_variant") in (None, "I", "H", "C"):    # реал не перенастраивали — на лидера J
+            set("live_variant", "J")
+        return ("🧪 Обновление теста v5: I — лидер, он остаётся. Добавлены J (как I, но ⚡ в 3 раза чувствительнее: "
+                "почти все оставшиеся плохие покупки — сразу после хода Binance против нас на 0.05–0.15 ATR) и K "
+                "(как I, но ставим, только когда покупателей на лучшей цене ≥70%). F и H выключены (фавориты от 0.60 — "
+                "худшие), их история в 📊 осталась. Блок ⚔️ считает с этого момента.")
+    moved = c.execute("SELECT COUNT(*) FROM mk_fills WHERE variant IN ('A','B','C','D')").fetchone()[0]
+    c.execute("UPDATE mk_fills SET variant = variant || '1' WHERE variant IN ('A','B','C','D')")
+    storage.set_setting("schema", SCHEMA)
+    storage.set_setting("schema_since", now)
+    for k in ("variants", "cool5", "cool15", "cross_fill"):
+        storage.set_setting("rt:" + k, None)
+        c.execute("DELETE FROM bot_settings WHERE key=?", ("rt:" + k,))
+    reset_cache()
+    if not moved:
+        return ""
+    return ("🔄 Обновление теста: после исполнения на стороне — пауза (5m 30 с, 15m 60 с), «продавец в стакане» "
+            "больше не считается исполнением. Результаты первого теста — в 📊 отдельно (A1–D1).")
+
+
+def window(tf: str) -> tuple[int, int]:
+    """(с какой секунды до конца, по какую) — котируем, пока from ≥ осталось ≥ to."""
+    a, b = (get("w15_from"), get("w15_to")) if tf == "15m" else (get("w5_from"), get("w5_to"))
+    return max(a, b), min(a, b)

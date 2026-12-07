@@ -1,0 +1,879 @@
+"""
+🧪 Мейкер (тест без денег): держим лимитные заявки на покупку сторон рынков Up/Down
+и считаем, какие из них исполнились бы и сколько бы это принесло.
+
+Несколько вариантов сразу. На одних и тех же рынках и данных параллельно работают независимые
+«воображаемые боты» — у каждого свои заявки, исполнения и итог:
+  A — на лучшей цене покупки (при спреде ≥ 2 тика — на тик лучше), обе стороны (как кошелёк 0x2a54…);
+  C — как A, только сторона-фаворит (цена ≥ 0.50);
+  E — как C, но только во второй части окна (прошло ≥ 40% окна);
+  F — как C, но фаворит от 0.60 (без зоны «монетки» 0.50–0.59);
+  B — на тик ниже лучшей и D — только аутсайдер: были в первом тесте (ночь на 06.12), оба в минусе,
+      по умолчанию выключены.
+
+Общие правила (кнопками ⚙️): размер заявки, пределы цены, окно котирования (15m: 15:00 → 4:00 до конца,
+5m: 5:00 → 1:30), лимиты окна (акций на сторону, $ на обе) — у каждого варианта свои; после исполнения
+на стороне — пауза (5m 30 с, 15m 60 с), чтобы покупки шли по всему окну, а не кончались лимитом в первую
+минуту; переставляем не чаще раза в MAKER_REQUOTE_SEC; заявка «встаёт» через MAKER_LATENCY_SEC
+(задержка сети) и встаёт В КОНЕЦ очереди на своей цене.
+
+Когда заявка исполнилась бы (консервативно):
+  - сделка на рынке ниже нашей цены — продавец прошёл через наш уровень: исполнены на объём сделки;
+  - сделка ровно по нашей цене — сначала съедается очередь перед нами, потом мы;
+  - очередь перед нами только уменьшается: отмены считаем позади нас; уровень стал меньше
+    нашей очереди — очередь = уровень;
+  - «продавец встал в стакане по нашей цене» — по умолчанию НЕ считаем: если мы перебили цену, а
+    продажа опустилась до нашей, чаще это другой мейкер, и в жизни сделки не было бы (MAKER_CROSS_FILL).
+Сделки по токену Down переводим в цену Up (1 − p): стаканы Up и Down зеркальные.
+
+🛡 Защита: цена монеты (Binance, иначе Chainlink) за guard_window секунд прошла
+≥ guard_atr × ATR(1m) — снимаем все заявки по монете на guard_cooldown секунд.
+
+Итог окна: исход по Chainlink (Up, если цена в конце не ниже страйка), потом сверка с
+официальным исходом (Gamma). Выигравшая акция — $1, проигравшая — 0. Маркаут: середина цены
+нашей стороны через 5 и 30 секунд после исполнения минус наша цена — минус значит, что после
+наших покупок цена падала (нас «обстреливают»).
+"""
+from __future__ import annotations
+import asyncio
+import logging
+import math
+import random
+import time
+from dataclasses import dataclass, field
+
+from config import settings
+from src import atr_feed, binance_ws, book_stream, chainlink_feed, market_discovery, runtime_state as rt, storage
+
+log = logging.getLogger("maker")
+
+DUR = {"5m": 300, "15m": 900}
+SIDES = ("Up", "Down")
+VARIANTS = {
+    "A": dict(name="лучшая цена покупки, обе стороны", offset=0, improve=True, sides="both"),
+    "G": dict(name="как A, но быстрый ⚡", offset=0, improve=True, sides="both", fast=True),
+    "I": dict(name="как G ⚡, но не ставим, когда продавцов на лучшей цене заметно больше", offset=0, improve=True,
+              sides="both", fast=True, imb=True),
+    "J": dict(name="как I, но ⚡ в 3 раза чувствительнее", offset=0, improve=True, sides="both", fast=True, imb=True,
+              fast_scale=1 / 3),
+    "K": dict(name="как I, но ставим, только когда покупателей на лучшей цене явно больше (≥70%)", offset=0,
+              improve=True, sides="both", fast=True, imb=True, imb_min=0.70),
+    "L": dict(name="как J, но ставим, только когда покупателей на лучшей цене явно больше (≥70%)", offset=0,
+              improve=True, sides="both", fast=True, imb=True, fast_scale=1 / 3, imb_min=0.70),
+    "S": dict(name="тень реала: правило реального варианта, его лимиты и настоящие задержки биржи", shadow=True),
+    "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
+    "H": dict(name="как F, но быстрый ⚡", offset=0, improve=True, sides="fav", min_price=0.60, fast=True),
+    "C": dict(name="только фаворит", offset=0, improve=True, sides="fav"),
+    "E": dict(name="фаворит во второй части окна", offset=0, improve=True, sides="fav", min_elapsed=0.4),
+    "B": dict(name="на тик ниже лучшей", offset=-1, improve=False, sides="both"),
+    "D": dict(name="только аутсайдер", offset=0, improve=True, sides="dog"),
+}
+# Первый тест (ночь на 06.12, без паузы после исполнения) — в статистике отдельно
+OLD_VARIANTS = {"A1": "A первого теста", "B1": "B первого теста", "C1": "C первого теста", "D1": "D первого теста"}
+EPS = 1e-9
+MIN_ORDER = 5.0                 # минимум биржи — 5 акций
+PREFETCH_SEC = 75               # рынок следующего окна ищем заранее
+DISCOVERY_RETRY_SEC = 5.0
+UNSUB_AFTER_END_SEC = 20        # токены окна отписываем через столько после конца
+SETTLE_WAIT_SEC = 3             # итог по Chainlink — не раньше, чем через столько после конца
+GAMMA_AFTER_SEC = 180           # нет цены Chainlink на конец — берём официальный исход через столько
+STALE_BOOK_SEC = 90             # стакан без обновлений дольше — не котируем
+MARKOUTS = (5, 30)
+
+
+def variant_text(v: str) -> str:
+    if v == "R":
+        return f"R — 💰 реальные деньги (вариант {rt.get('live_variant')})"
+    if v in VARIANTS and is_shadow(v):
+        return f"{v} — тень реала: правило {live_variant()}, лимиты реала, задержки биржи как у реала"
+    if v in VARIANTS:
+        return f"{v} — {VARIANTS[v]['name']}"
+    return f"{v} — {OLD_VARIANTS.get(v, 'старый вариант')} (без паузы после исполнения)"
+
+
+@dataclass
+class Order:
+    variant: str
+    side: str
+    price: float
+    size: float                 # сколько акций ещё не исполнено
+    queue: float                # акций перед нами на нашей цене
+    placed: float
+    active_at: float
+    cancel_at: float | None = None      # снятие отправлено: до этого момента заявку ещё могут исполнить
+
+
+def is_shadow(v: str) -> bool:
+    return bool(VARIANTS.get(v, {}).get("shadow"))
+
+
+def live_variant() -> str:
+    """Правило, которое повторяет реал (и его тень S)."""
+    v = rt.get("live_variant")
+    return v if v in VARIANTS and not is_shadow(v) else "J"
+
+
+def spec(v: str) -> dict:
+    """Правило варианта; у тени реала S — правило реального варианта."""
+    s = VARIANTS[v]
+    if s.get("shadow"):
+        return {**VARIANTS[live_variant()], "name": s["name"], "shadow": True}
+    return s
+
+
+def is_fast(v: str) -> bool:
+    return v in VARIANTS and bool(spec(v).get("fast"))
+
+
+def live_markets() -> set:
+    return {tuple(m.split(":", 1)) for m in rt.get("live_markets")}
+
+
+def _alive(o: Order | None, now: float) -> bool:
+    return o is not None and o.active_at <= now and (o.cancel_at is None or now < o.cancel_at)
+
+
+def _keys():
+    return [(v, s) for v in VARIANTS for s in SIDES]
+
+
+@dataclass
+class Win:
+    asset: str
+    tf: str
+    start: int
+    end: int
+    slug: str
+    tokens: dict
+    strike: float | None = None
+    orders: dict = field(default_factory=lambda: {k: None for k in _keys()})
+    pos: dict = field(default_factory=lambda: {k: [0.0, 0.0] for k in _keys()})     # [акций, $]
+    last_move: dict = field(default_factory=lambda: {k: 0.0 for k in _keys()})
+    last_fill: dict = field(default_factory=lambda: {k: 0.0 for k in _keys()})
+    quotes: int = 0
+    moves: int = 0
+    guards: int = 0
+    fills: int = 0
+    path: list = field(default_factory=list)
+    last_path: float = 0.0
+    done: bool = False          # отписались, ждём итога
+    dying: list = field(default_factory=list)                                       # снимаются (ещё живы)
+    fast_until: dict = field(default_factory=dict)          # ⚡ (вариант, сторона) → под угрозой до
+    fast_base: dict = field(default_factory=lambda: {s: 0.0 for s in SIDES})        # для счёта рывков (базовый порог)
+    fast_guards: int = 0
+
+    @property
+    def key(self) -> tuple:
+        return (self.asset, self.tf, self.start)
+
+    def cost(self, v: str) -> float:
+        return self.pos[(v, "Up")][1] + self.pos[(v, "Down")][1]
+
+
+_wins: dict[tuple, Win] = {}
+_token_map: dict[str, tuple] = {}           # токен -> (ключ окна, сторона)
+_discovery: dict[tuple, float] = {}         # ключ -> когда можно искать снова
+_pending: set = set()
+_guard_until: dict[str, float] = {}
+_seen_trades: dict[tuple, float] = {}
+_markouts: list = []                        # (когда, id исполнения, ключ окна, сторона, цена, через сколько)
+_tasks: set = set()
+threat_hooks: list = []         # fn(окно, сторона, время, варианты) — ⚡ рывок Binance против стороны (реал)
+# Задержки биржи для тени реала S (от решения до ответа биржи): по умолчанию из настроек, потом — намеренные реалом
+shadow_lat = {"place": float(settings.SHADOW_PLACE_LAT), "cancel": float(settings.SHADOW_CANCEL_LAT)}
+# последние задержки реала (очередь из live): тень S берёт случайную из них — с настоящим разбросом и хвостами
+# (у реала 4% постановок и снятий дольше секунды), а не медиану
+shadow_samples: dict = {"place": None, "cancel": None}
+counters = {"trades": 0, "fills": 0, "since": time.time()}
+
+
+def _now() -> float:
+    return time.time()
+
+
+def reset() -> None:
+    """Для тестов (заявки и окна; быстрые снятия — в окнах)."""
+    _wins.clear(); _token_map.clear(); _discovery.clear(); _pending.clear()
+    _guard_until.clear(); _seen_trades.clear(); _markouts.clear()
+    counters.update(trades=0, fills=0, since=_now())
+    shadow_lat.update(place=float(settings.SHADOW_PLACE_LAT), cancel=float(settings.SHADOW_CANCEL_LAT))
+    shadow_samples.update(place=None, cancel=None)
+
+
+def shadow_delay(kind: str) -> float:
+    """Задержка тени S: случайная из последних замеров реала (≥ 20), иначе медиана (настройки или прошлый запуск)."""
+    q = shadow_samples.get(kind)
+    if q is not None and len(q) >= 20:
+        return float(q[random.randrange(len(q))])
+    return float(shadow_lat[kind])
+
+
+def window_start(tf: str, now: float) -> int:
+    d = DUR[tf]
+    return int(now // d) * d
+
+
+def slug_of(asset: str, tf: str, start: int) -> str:
+    return f"{asset}-updown-{tf}-{start}"
+
+
+def enabled_markets() -> list[tuple[str, str]]:
+    if not rt.get("on"):
+        return []
+    return [(a, tf) for a in rt.get("coins") for tf in rt.get("tfs") if tf in DUR]
+
+
+def discovery_markets() -> list[tuple[str, str]]:
+    """Где искать окна: рынки теста и, если включены реальные заявки, их рынки (даже если тест там выключен)."""
+    out = list(enabled_markets())
+    if rt.get("live_on"):
+        for m in rt.get("live_markets"):
+            a, tf = m.split(":", 1)
+            if (a, tf) not in out and tf in DUR:
+                out.append((a, tf))
+    return out
+
+
+def enabled_variants() -> list[str]:
+    return [v for v in VARIANTS if v in rt.get("variants")]
+
+
+# ------------------------------------------------------------------ окна ----
+
+def add_window(asset: str, tf: str, start: int, up_token: str, down_token: str) -> Win:
+    """Окно найдено: подписываемся на стакан, поднимаем уже купленное (после перезапуска)."""
+    w = Win(asset=asset, tf=tf, start=int(start), end=int(start) + DUR[tf], slug=slug_of(asset, tf, start),
+            tokens={"Up": up_token, "Down": down_token})
+    _wins[w.key] = w
+    _token_map[up_token] = (w.key, "Up")
+    _token_map[down_token] = (w.key, "Down")
+    book_stream.subscribe([up_token, down_token], watch_after_ms=int(start) * 1000)
+    storage.window_upsert(asset, tf, start, end_ts=w.end, slug=w.slug)
+    for f in storage.fills_for_window(asset, tf, start):
+        k = (f["variant"] or "A", f["side"])
+        if k in w.pos:
+            w.pos[k][0] += f["shares"] or 0.0
+            w.pos[k][1] += f["usd"] or 0.0
+            w.last_fill[k] = max(w.last_fill[k], f["ts"] or 0.0)
+        w.fills += 1
+    return w
+
+
+async def _discover(asset: str, tf: str, start: int) -> None:
+    key = (asset, tf, start)
+    try:
+        toks = await market_discovery.get_window_tokens(asset, tf, start)
+        if toks and key not in _wins:
+            add_window(asset, tf, start, toks[0], toks[1])
+        elif not toks:
+            _discovery[key] = _now() + DISCOVERY_RETRY_SEC
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Рынок %s не найден: %s", slug_of(asset, tf, start), exc)
+        _discovery[key] = _now() + DISCOVERY_RETRY_SEC
+    finally:
+        _pending.discard(key)
+
+
+def ensure_windows(now: float) -> None:
+    for asset, tf in discovery_markets():
+        cur = window_start(tf, now)
+        starts = [cur]
+        if cur + DUR[tf] - now <= PREFETCH_SEC:
+            starts.append(cur + DUR[tf])
+        for st in starts:
+            key = (asset, tf, st)
+            if key in _wins or key in _pending or _discovery.get(key, 0) > now:
+                continue
+            _pending.add(key)
+            try:
+                t = asyncio.get_running_loop().create_task(_discover(asset, tf, st))
+                _tasks.add(t)
+                t.add_done_callback(_tasks.discard)
+            except RuntimeError:            # нет цикла (тесты) — пропускаем
+                _pending.discard(key)
+
+
+# ---------------------------------------------------------------- котировка ----
+
+def t_left(w: Win, now: float) -> float:
+    return w.end - now
+
+
+def in_zone(w: Win, now: float) -> bool:
+    a, b = rt.window(w.tf)
+    left = t_left(w, now)
+    return now >= w.start and b <= left <= a
+
+
+def guarded(asset: str, now: float) -> bool:
+    return _guard_until.get(asset, 0.0) > now
+
+
+def book_ok(token: str, now: float) -> bool:
+    return not book_problem(token, now)               # нет / устарел / кривой (покупка ≥ продажи) — не котируем
+
+
+def book_problem(token: str, now: float) -> str:
+    """Почему по стакану токена котировать нельзя ("" — можно)."""
+    b = book_stream.get_book(token)
+    if not b or not b.get("bids") or not b.get("asks"):
+        return "нет стакана"
+    if now * 1000 - (b.get("received_ms") or 0) > STALE_BOOK_SEC * 1000:
+        return "стакан устарел"
+    if max(b["bids"]) >= min(b["asks"]) - EPS:
+        return "стакан кривой"
+    return ""
+
+
+def quote(w: Win, side: str, now: float, variant: str = "A", mine: tuple | None = None) -> tuple[float | None, str]:
+    """(цена, по которой вариант хочет стоять на этой стороне, "") или (None, почему не котировать).
+    mine — наши реальные заявки в стакане этого токена: ({цена: акций} покупок, {цена: акций} продаж — это
+    зеркало наших заявок на другой стороне). Реал решает по стакану БЕЗ себя — так же, как тест (бумажных
+    заявок в стакане нет). До v6.5 реал видел себя: заявка, перебившая цену на тик, одна стоит на лучшей
+    покупке → «покупателей нет» → реал тут же снимал её и через полсекунды ставил снова."""
+    token = w.tokens[side]
+    bad = book_problem(token, now)
+    if bad:
+        return None, bad
+    mb, ma = mine or (None, None)
+    bid, _bsz, ask, _asz = book_stream.top_of_book(token, mb, ma)
+    if bid is None or ask is None:
+        return None, "в стакане только мы"
+    tick = book_stream.tick_size(token) or 0.01
+    spec = globals()["spec"](variant)
+    mid = (bid + ask) / 2
+    if (spec["sides"] == "fav" and mid < 0.5 - EPS) or (spec["sides"] == "dog" and mid >= 0.5 - EPS):
+        return None, "не та сторона (фаворит/аутсайдер)"
+    if spec.get("min_elapsed") and (now - w.start) < spec["min_elapsed"] * DUR[w.tf]:
+        return None, "рано в окне"
+    if spec.get("imb"):
+        im, th = imbalance(token, mine), imb_min(variant)
+        if im < th - EPS:
+            return None, f"покупателей мало: {im * 100:.0f}% < {th * 100:.0f}%"
+    price = bid + spec["offset"] * tick
+    if spec["improve"] and rt.get("improve") and ask - bid >= 2 * tick - EPS:
+        price = bid + tick
+    price = round(round(price / tick) * tick, 6)
+    if ma:
+        # своя заявка другой стороны в нашем стакане — продажа: купить по её цене — купить у себя (биржа отклонит
+        # «только мейкер»). Тест при спреде 2 тика ставит обе стороны на середину, реал — одну на середину,
+        # вторую на лучшую покупку.
+        own_ask = min(ma)
+        if price >= own_ask - EPS:
+            price = round(round((own_ask - tick) / tick) * tick, 6)
+            if price < bid - EPS:
+                return None, "купили бы у себя"
+    if price >= ask - EPS:                      # только мейкер: не пересекаем продажу
+        return None, "пересекла бы продажу"
+    lo = max(rt.get("min_price"), spec.get("min_price") or 0.0)
+    if not (lo - EPS <= price <= rt.get("max_price") + EPS):
+        return None, f"цена {price:.2f} вне {lo:.2f}–{rt.get('max_price'):.2f}"
+    return price, ""
+
+
+def desired_price(w: Win, side: str, now: float, variant: str = "A", mine: tuple | None = None) -> float | None:
+    """Цена, по которой вариант хочет стоять на этой стороне, или None — не котировать (см. quote)."""
+    return quote(w, side, now, variant, mine)[0]
+
+
+def imbalance(token: str, mine: tuple | None = None) -> float:
+    """Перекос очереди своей стороны: объём лучшей покупки / (покупки + продажи). Нет данных — 0.5.
+    mine — наши реальные заявки ({покупки}, {продажи}): их не считаем, смотрим на чужие очереди."""
+    mb, ma = mine or (None, None)
+    _b, bsz, _a, asz = book_stream.top_of_book(token, mb, ma)
+    bsz = bsz or 0.0
+    tot = bsz + (asz or 0.0)
+    return bsz / tot if tot > 0 else 0.5
+
+
+def imb_min(v: str) -> float:
+    """Порог доли покупателей варианта: свой (K) или общий из настроек (I, J)."""
+    th = spec(v).get("imb_min")
+    return float(rt.get("imb_min")) if th is None else float(th)
+
+
+def fast_k(v: str) -> float:
+    """Порог ⚡ варианта в ATR: общий из настроек × множитель варианта (J — в 3 раза чувствительнее)."""
+    return float(rt.get("fast_atr")) * float(spec(v).get("fast_scale", 1.0))
+
+
+def order_size(w: Win, side: str, variant: str = "A", price: float | None = None) -> float:
+    """Сколько акций ставить с учётом лимитов окна варианта. Меньше минимума биржи — 0.
+    Тень реала S — с лимитами реала и тем же расчётом, что у реальных заявок."""
+    if is_shadow(variant):
+        size = min(float(rt.get("live_size")), float(rt.get("live_max_shares")) - w.pos[(variant, side)][0])
+        room = float(rt.get("live_max_usd")) - w.cost(variant)
+        if price:
+            size = min(size, math.floor(room / price + 1e-9))
+        size = float(math.floor(size + 1e-9))
+        return size if size >= MIN_ORDER - EPS else 0.0
+    size = float(rt.get("size"))
+    size = min(size, float(rt.get("max_shares")) - w.pos[(variant, side)][0])
+    if w.cost(variant) >= float(rt.get("max_usd")) - EPS:
+        return 0.0
+    return size if size >= MIN_ORDER - EPS else 0.0
+
+
+def _log_order(w: Win, o: Order, action: str, note: str = "", now: float | None = None) -> None:
+    """В журнал — только снятия защитой: обычных постановок и перестановок тысячи в час (их считаем в окне)."""
+    if action == "cancel" and note.startswith("🛡"):
+        storage.order_event(now or _now(), o.variant, w.asset, w.tf, w.start, o.side, action, o.price, o.size,
+                            o.queue, note)
+
+
+def cancel(w: Win, key: tuple, note: str, now: float | None = None) -> None:
+    """Снять заявку. У ⚡ вариантов снятие доходит до биржи через MAKER_CANCEL_LATENCY_SEC — до этого заявку
+    ещё могут исполнить (как в жизни); у медленных A/F — сразу (как в прошлых версиях теста)."""
+    o = w.orders.get(key)
+    if o is None:
+        return
+    _log_order(w, o, "cancel", note, now)
+    w.orders[key] = None
+    sh = is_shadow(o.variant)
+    lat = shadow_delay("cancel") if sh else float(settings.MAKER_CANCEL_LATENCY_SEC)
+    now = _now() if now is None else now
+    if (is_fast(o.variant) or sh) and lat > 0 and o.active_at <= now:
+        o.cancel_at = now + lat
+        w.dying.append(o)
+
+
+def cancel_window(w: Win, note: str, now: float | None = None) -> None:
+    for k in _keys():
+        cancel(w, k, note, now)
+
+
+def cancel_all(asset: str | None = None, note: str = "") -> None:
+    for w in list(_wins.values()):
+        if asset is None or w.asset == asset:
+            cancel_window(w, note)
+
+
+def place(w: Win, key: tuple, price: float, size: float, now: float, moved: bool) -> Order:
+    v, side = key
+    queue = book_stream.level_size(w.tokens[side], "bid", price)     # встаём в конец очереди на этой цене
+    lat = shadow_delay("place") if is_shadow(v) else settings.MAKER_LATENCY_SEC
+    o = Order(variant=v, side=side, price=price, size=size, queue=queue, placed=now, active_at=now + float(lat))
+    w.orders[key] = o
+    w.last_move[key] = now
+    if moved:
+        w.moves += 1
+    else:
+        w.quotes += 1
+    _log_order(w, o, "move" if moved else "place", now=now)
+    return o
+
+
+def manage(w: Win, now: float) -> None:
+    """Поставить / переставить / снять заявки окна (по всем вариантам)."""
+    active = (w.asset, w.tf) in enabled_markets() and in_zone(w, now) and not guarded(w.asset, now)
+    on_vars = enabled_variants()
+    lm = live_markets()
+    for key in _keys():
+        v, side = key
+        o = w.orders.get(key)
+        if not active or v not in on_vars or (is_shadow(v) and (w.asset, w.tf) not in lm):
+            if o is not None:
+                cancel(w, key, "окно котирования закончилось" if active is False and now >= w.start else "выключено",
+                       now)
+            continue
+        price = desired_price(w, side, now, v)
+        size = order_size(w, side, v, price) if price is not None else 0.0
+        if price is None or size <= 0:
+            if o is not None:
+                cancel(w, key, "нет цены или лимит", now)
+            continue
+        if is_fast(v) and w.fast_until.get(key, 0.0) > now:   # ⚡ Binance рванул против этой стороны
+            if o is not None:
+                cancel(w, key, "⚡ рывок против стороны", now)
+            continue
+        if is_shadow(v):
+            requote = float(settings.LIVE_FAST_REQUOTE_SEC if is_fast(v) else settings.LIVE_REQUOTE_SEC)
+        else:
+            requote = float(settings.FAST_REQUOTE_SEC if is_fast(v) else settings.MAKER_REQUOTE_SEC)
+        if o is None:
+            if now - w.last_fill[key] < rt.cooldown(w.tf):      # пауза после исполнения на этой стороне
+                continue
+            place(w, key, price, size, now, moved=False)
+        elif abs(o.price - price) > EPS and now - w.last_move[key] >= requote:
+            cancel(w, key, "переставляю", now)
+            place(w, key, price, size, now, moved=True)
+        elif o.active_at <= now:
+            # очередь перед нами не может быть больше, чем стоит на уровне (отмены считаем позади нас)
+            lvl = book_stream.level_size(w.tokens[side], "bid", o.price)
+            if lvl < o.queue:
+                o.queue = lvl
+
+
+def _context(w: Win, side: str, now: float) -> dict:
+    other = "Down" if side == "Up" else "Up"
+    bid, _a, ask, _b = book_stream.top_of_book(w.tokens[side])
+    obid, _c, oask, _d = book_stream.top_of_book(w.tokens[other])
+    cl, _age = chainlink_feed.latest(w.asset)
+    bn, _bage = binance_ws.latest(w.asset)
+    sg = 1.0 if side == "Up" else -1.0
+    mv1, mv3 = binance_ws.change(w.asset, 1.0, now), binance_ws.change(w.asset, 3.0, now)
+    return dict(bid=bid, ask=ask, opp_bid=obid, opp_ask=oask, cl_price=cl, strike=w.strike,
+                atr=atr_feed.get(w.asset, now), bn_price=bn, imb=round(imbalance(w.tokens[side]), 4),
+                bn_mv1=None if mv1 is None else round(mv1 * sg, 6), bn_mv3=None if mv3 is None else round(mv3 * sg, 6))
+
+
+def fill(w: Win, key: tuple, shares: float, how: str, now: float, queue_before: float | None = None) -> float:
+    """Исполнить текущую заявку (вариант, сторона) на shares акций (не больше остатка)."""
+    return fill_order(w, w.orders.get(key), shares, how, now, queue_before)
+
+
+def fill_order(w: Win, o: Order | None, shares: float, how: str, now: float,
+               queue_before: float | None = None) -> float:
+    """Исполнить заявку (текущую или уже снимаемую) на shares акций. Возвращает исполненное."""
+    if o is None or shares <= EPS:
+        return 0.0
+    key = (o.variant, o.side)
+    q = math.floor(min(o.size, shares) * 10000 + 1e-6) / 10000
+    if q <= EPS:
+        return 0.0
+    o.size -= q
+    w.last_fill[key] = now
+    usd = round(q * o.price, 6)
+    w.pos[key][0] += q
+    w.pos[key][1] += usd
+    w.fills += 1
+    counters["fills"] += 1
+    fid = storage.fill_insert(ts=now, variant=o.variant, asset=w.asset, tf=w.tf, start_ts=w.start, side=o.side,
+                              price=o.price, shares=q, usd=usd, t_left=round(t_left(w, now), 1), how=how,
+                              queue_before=queue_before, **_context(w, o.side, now))
+    for dt in MARKOUTS:
+        _markouts.append((now + dt, fid, w.key, o.side, o.price, dt))
+    if o.size <= EPS:
+        if w.orders.get(key) is o:
+            w.orders[key] = None
+        elif o in w.dying:
+            w.dying.remove(o)
+    return q
+
+
+def on_trade(asset_id: str, price: float, size: float, side: str, server_ms, recv_ms) -> None:
+    """Сделка на рынке: исполнила бы она заявки вариантов? Каждый вариант — отдельно и независимо."""
+    m = _token_map.get(asset_id)
+    if not m:
+        return
+    w = _wins.get(m[0])
+    if w is None:
+        return
+    now = _now()
+    counters["trades"] += 1
+    p_up = price if m[1] == "Up" else 1.0 - price
+    stamp = server_ms if server_ms else (recv_ms // 200 if recv_ms else int(now * 5))
+    dk = (w.key, round(p_up, 4), round(size, 4), stamp)
+    if dk in _seen_trades:                          # одна и та же сделка пришла и по Up, и по Down
+        return
+    _seen_trades[dk] = now
+    for v in VARIANTS:
+        cand = []
+        orders = [w.orders.get((v, s)) for s in SIDES] + [o for o in w.dying if o.variant == v]
+        for i, o in enumerate(orders):
+            if not _alive(o, now):
+                continue
+            p_side = p_up if o.side == "Up" else 1.0 - p_up
+            if p_side < o.price - EPS:
+                cand.append((0, i, o, "насквозь"))
+            elif abs(p_side - o.price) <= EPS:
+                cand.append((1, i, o, "очередь"))
+        left = size
+        for _rank, _i, o, how in sorted(cand, key=lambda c: (c[0], c[1])):
+            if left <= EPS:
+                break
+            if how == "насквозь":
+                got = fill_order(w, o, left, how, now, queue_before=o.queue)
+            else:
+                before = o.queue
+                take = max(0.0, left - o.queue)
+                o.queue = max(0.0, o.queue - left)
+                got = fill_order(w, o, take, how, now, queue_before=before) if take > EPS else 0.0
+                left -= min(left, before)
+            left -= got
+
+
+def check_cross(w: Win, now: float) -> None:
+    """Продавец встал по нашей цене или дешевле — в жизни он продал бы нам (только если включено cross_fill)."""
+    if not rt.get("cross_fill"):
+        return
+    for o in [w.orders.get(k) for k in _keys()] + list(w.dying):
+        if not _alive(o, now):
+            continue
+        token = w.tokens[o.side]
+        b = book_stream.get_book(token)
+        if not b or not b.get("asks") or not b.get("bids"):
+            continue
+        if max(b["bids"]) >= min(b["asks"]) - EPS:      # кривой стакан — не верим
+            continue
+        avail = book_stream.ask_size_upto(token, o.price)
+        if avail > EPS:
+            fill_order(w, o, avail, "продавец в стакане", now, queue_before=o.queue)
+
+
+# ------------------------------------------------------------------ защита ----
+
+def _move_chainlink(asset: str, window: float, now: float) -> float | None:
+    p_now, age = chainlink_feed.latest(asset)
+    if p_now is None or age is None or age > 5:
+        return None
+    p0 = chainlink_feed.price_at(asset, now - window, tolerance_sec=max(2.0, window))
+    return abs(p_now - p0) if p0 is not None else None
+
+
+def guard_check(now: float) -> None:
+    k = float(rt.get("guard_atr"))
+    if k <= 0:
+        return
+    window = float(rt.get("guard_window"))
+    for asset in {a for a, _tf in discovery_markets()}:
+        atr = atr_feed.get(asset, now)
+        if not atr:
+            continue
+        mv, src = binance_ws.move(asset, window, now), "binance"
+        if mv is None:
+            mv, src = _move_chainlink(asset, window, now), "chainlink"
+        if mv is None or mv < k * atr:
+            continue
+        was = guarded(asset, now)
+        until = now + float(rt.get("guard_cooldown"))
+        _guard_until[asset] = until
+        if not was:
+            storage.guard_event(now, asset, mv, atr, src, until)
+            for w in _wins.values():
+                if w.asset == asset and w.start <= now <= w.end:
+                    w.guards += 1
+                    cancel_window(w, f"🛡 рывок {mv:.4g} за {window:g}с (ATR {atr:.4g})", now)
+
+
+def on_binance(asset: str, price: float, ts: float) -> None:
+    """⚡ Каждая сделка Binance: цена за fast_window секунд ушла на ≥ порог варианта × ATR — сторона, против
+    которой ушла цена (рост — Down, падение — Up), у этого быстрого варианта снимается и fast_cool секунд не
+    ставится. Порог: общий fast_atr (G, I, K), у J — в 3 раза меньше."""
+    base = float(rt.get("fast_atr"))
+    if base <= 0:
+        return
+    now = _now()
+    # ход считаем по часам Binance (время сделки) — расхождение часов сервера не ломает защиту
+    chg = binance_ws.change(asset, float(rt.get("fast_window")), ts if ts and abs(ts - now) < 30 else now)
+    if chg is None:
+        return
+    atr = atr_feed.get(asset, now)
+    if not atr:
+        return
+    hit = {v for v in VARIANTS if is_fast(v) and abs(chg) >= fast_k(v) * atr}
+    if not hit:
+        return
+    side = "Down" if chg > 0 else "Up"
+    until = now + float(rt.get("fast_cool"))
+    base_hit = abs(chg) >= base * atr
+    for w in list(_wins.values()):
+        if w.asset != asset or not (w.start <= now <= w.end):
+            continue
+        if base_hit:
+            if w.fast_base[side] <= now:
+                w.fast_guards += 1
+            w.fast_base[side] = max(w.fast_base[side], until)
+        for v in hit:
+            w.fast_until[(v, side)] = max(w.fast_until.get((v, side), 0.0), until)
+            cancel(w, (v, side), "⚡ рывок против стороны", now)
+        for hook in threat_hooks:
+            try:
+                hook(w, side, now, hit)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Крючок рывка: %s", exc)
+
+
+# --------------------------------------------------------------- путь окна ----
+
+def _num(x, nd=4):
+    return None if x is None else round(float(x), nd)
+
+
+def record_path(w: Win, now: float) -> None:
+    if now - w.last_path < float(settings.REC_STEP_SEC) or not (w.start <= now <= w.end):
+        return
+    w.last_path = now
+    ub, ubs, ua, uas = book_stream.top_of_book(w.tokens["Up"])
+    db, _dbs, da, _das = book_stream.top_of_book(w.tokens["Down"])
+    cl, _ = chainlink_feed.latest(w.asset)
+    bn, _ = binance_ws.latest(w.asset)
+    ou, od = w.orders.get(("A", "Up")), w.orders.get(("A", "Down"))
+    w.path.append([round(t_left(w, now), 1), ub, ua, db, da, ubs, uas, _num(cl, 6), _num(bn, 6),
+                   _num(atr_feed.get(w.asset, now), 6), ou.price if ou else None, od.price if od else None])
+    if w.strike is None and now >= w.start + 1:
+        w.strike = chainlink_feed.strike_for(w.slug, w.asset, w.start)
+
+
+# --------------------------------------------------------------------- итог ----
+
+def _mid(w: Win, side: str) -> float | None:
+    bid, _a, ask, _b = book_stream.top_of_book(w.tokens[side])
+    if bid is None or ask is None:
+        return None
+    return (bid + ask) / 2
+
+
+def process_markouts(now: float) -> None:
+    keep = []
+    for due, fid, key, side, price, dt in _markouts:
+        if due > now:
+            keep.append((due, fid, key, side, price, dt))
+            continue
+        w = _wins.get(key)
+        mid = _mid(w, side) if w is not None and now <= w.end + 2 else None
+        if mid is not None:
+            storage.fill_update(fid, **{f"mark{dt}": round(mid - price, 4)})
+    _markouts[:] = keep
+
+
+def settle_window(asset: str, tf: str, start: int, outcome: str, cl_end: float | None, source: str) -> dict:
+    """Итог окна по исходу: обновить исполнения и окно. Возвращает {вариант: P&L}."""
+    by = {}
+    fl = storage.fills_for_window(asset, tf, start)
+    for f in fl:
+        won = 1 if f["side"].lower() == outcome.lower() else 0
+        p = round((f["shares"] if won else 0.0) - f["usd"], 6)
+        storage.fill_update(f["id"], won=won, pnl=p)
+        b = by.setdefault(f["variant"] or "A", {"sh_up": 0.0, "usd_up": 0.0, "sh_dn": 0.0, "usd_dn": 0.0, "pnl": 0.0})
+        sfx = "up" if f["side"] == "Up" else "dn"
+        b["sh_" + sfx] += f["shares"]
+        b["usd_" + sfx] += f["usd"]
+        b["pnl"] += p
+    for b in by.values():
+        for k in b:
+            b[k] = round(b[k], 6)
+    fields = dict(outcome=outcome, by_var=by, settled_ts=int(_now()), fills=len(fl))
+    if cl_end is not None:
+        fields["cl_end"] = cl_end
+    if source == "gamma":
+        fields["gamma_outcome"] = outcome
+    storage.window_upsert(asset, tf, start, **fields)
+    return {v: b["pnl"] for v, b in by.items()}
+
+
+def _flush_window(w: Win) -> None:
+    storage.window_upsert(w.asset, w.tf, w.start, strike=w.strike, quotes=w.quotes, moves=w.moves,
+                          guards=w.guards, path=w.path or None, fast_guards=w.fast_guards)
+
+
+def finish_windows(now: float) -> None:
+    """После конца окна: снять заявки, отписаться, сохранить путь; итог — по Chainlink."""
+    for key, w in list(_wins.items()):
+        if now < w.end:
+            continue
+        cancel_window(w, "окно закончилось", now)
+        if now >= w.end + 2:
+            w.dying.clear()
+        if not w.done and now >= w.end + UNSUB_AFTER_END_SEC:
+            w.done = True
+            if w.strike is None:
+                w.strike = chainlink_feed.strike_for(w.slug, w.asset, w.start)
+            _flush_window(w)
+            book_stream.unsubscribe(list(w.tokens.values()))
+            for t in w.tokens.values():
+                _token_map.pop(t, None)
+        if w.done:
+            _wins.pop(key, None)
+
+
+async def settle_due(now: float) -> None:
+    for row in storage.windows_unsettled(now - SETTLE_WAIT_SEC):
+        asset, tf, start, end = row["asset"], row["tf"], row["start_ts"], row["end_ts"]
+        if (asset, tf, start) in _wins and not _wins[(asset, tf, start)].done and now < end + UNSUB_AFTER_END_SEC:
+            continue                                  # путь ещё пишется
+        strike = row["strike"] or chainlink_feed.strike_for(row["slug"] or slug_of(asset, tf, start), asset, start)
+        cl_end = chainlink_feed.price_after(asset, end)
+        if strike and cl_end:
+            if row["strike"] is None:
+                storage.window_upsert(asset, tf, start, strike=strike)
+            settle_window(asset, tf, start, "Up" if cl_end >= strike else "Down", cl_end, "chainlink")
+        elif now >= end + GAMMA_AFTER_SEC:
+            try:
+                res = await market_discovery.get_resolution(row["slug"] or slug_of(asset, tf, start))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Исход %s: %s", row["slug"], exc)
+                res = None
+            if res:
+                settle_window(asset, tf, start, "Up" if res.upper() == "UP" else "Down", None, "gamma")
+            elif now >= end + 6 * 3600:               # так и не узнали — закрываем без итога
+                storage.window_upsert(asset, tf, start, settled_ts=int(now), outcome="?")
+
+
+async def confirm_due(now: float) -> None:
+    """Сверить итог по Chainlink с официальным исходом (Gamma); не совпал — пересчитать."""
+    for row in storage.windows_to_confirm(now - 240, now - 6 * 3600):
+        try:
+            res = await market_discovery.get_resolution(row["slug"] or slug_of(row["asset"], row["tf"], row["start_ts"]))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Сверка %s: %s", row["slug"], exc)
+            continue
+        if not res:
+            continue
+        official = "Up" if res.upper() == "UP" else "Down"
+        if official != row["outcome"]:
+            log.warning("Исход %s: по Chainlink %s, официально %s — пересчитываю", row["slug"], row["outcome"], official)
+            settle_window(row["asset"], row["tf"], row["start_ts"], official, row["cl_end"], "gamma")
+        else:
+            storage.window_upsert(row["asset"], row["tf"], row["start_ts"], gamma_outcome=official)
+        await asyncio.sleep(0.2)
+
+
+# -------------------------------------------------------------------- цикл ----
+
+def step(now: float) -> None:
+    """Один проход: окна, защита, заявки, исполнения по стакану, путь, маркауты."""
+    ensure_windows(now)
+    guard_check(now)
+    for w in list(_wins.values()):
+        if now < w.start:
+            continue
+        if w.dying:
+            w.dying[:] = [o for o in w.dying if o.cancel_at is not None and now < o.cancel_at and o.size > EPS]
+        record_path(w, now)
+        manage(w, now)
+        check_cross(w, now)
+    process_markouts(now)
+    finish_windows(now)
+    if len(_seen_trades) > 5000:
+        edge = now - 30
+        for k in [k for k, t in _seen_trades.items() if t < edge]:
+            _seen_trades.pop(k, None)
+
+
+async def run_forever() -> None:
+    book_stream.add_trade_listener(on_trade)
+    binance_ws.add_listener(on_binance)
+    last_slow = 0.0
+    while True:
+        now = _now()
+        try:
+            step(now)
+            if now - last_slow >= 15:
+                last_slow = now
+                await settle_due(now)
+                await confirm_due(now)
+        except Exception as exc:  # noqa: BLE001 — цикл не должен падать
+            log.exception("Мейкер: ошибка цикла: %s", exc)
+        await asyncio.sleep(float(settings.MAKER_LOOP_SEC))
+
+
+# ------------------------------------------------------------------ сводка ----
+
+def live_lines(now: float | None = None) -> list[str]:
+    """Что происходит прямо сейчас — для главного экрана: заявки варианта A и купленное по вариантам."""
+    now = _now() if now is None else now
+    out = []
+    for w in sorted(_wins.values(), key=lambda x: (x.asset, x.tf, x.start)):
+        if not (w.start <= now <= w.end):
+            continue
+        left = int(w.end - now)
+        parts = []
+        for s in SIDES:
+            o = w.orders.get(("A", s))
+            parts.append(f"{s} " + (f"{o.price:.2f}" + (f" (очередь {o.queue:.0f})" if o.queue > 0 else "") if o else "—"))
+        bought = ", ".join(f"{v} ${w.cost(v):.2f}" for v in enabled_variants() if w.cost(v) > 0)
+        g = " 🛡" if guarded(w.asset, now) else ""
+        out.append(f"{w.asset.upper()} {w.tf} ({left // 60}:{left % 60:02d}){g}: заявки A — " + ", ".join(parts)
+                   + (f"; куплено {bought}" if bought else ""))
+    return out
