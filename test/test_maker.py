@@ -263,7 +263,7 @@ class TestVariants(Base):
         rt.set("variants", ["A", "B", "C", "D"])
         self.assertTrue(rt.migrate(self.now))
         self.assertEqual(storage.fills_between(0, self.now + 1)[0]["variant"], "C1")
-        self.assertEqual(rt.get("variants"), ["A", "I", "J", "K", "L", "M", "N", "P", "S"])
+        self.assertEqual(rt.get("variants"), ["A", "I", "J", "K", "L", "M", "N", "P", "S", "T", "U", "V"])
         self.assertFalse(rt.migrate(self.now))
         txt = stats.stats_text(self.now)
         self.assertIn("Первый тест", txt)
@@ -354,13 +354,14 @@ class TestFast(Base):
         import os
         path = os.path.join(tempfile.mkdtemp(), "old.db")
         c = sqlite3.connect(path)
-        old = storage.SCHEMA.replace(",\n    imb REAL, bn_mv1 REAL, bn_mv3 REAL\n", "\n")   # схема v3, без новых колонок
+        old = storage.SCHEMA.replace(",\n    imb REAL, bn_mv1 REAL, bn_mv3 REAL, trig REAL, lat REAL, ask0 REAL\n",
+                                     "\n")                                               # схема v3, без новых колонок
         self.assertNotIn("bn_mv1", old)
         c.executescript(old)
         c.close()
         storage.init_db(path)
         cols = {r[1] for r in storage.conn().execute("PRAGMA table_info(mk_fills)")}
-        self.assertTrue({"imb", "bn_mv1", "bn_mv3"} <= cols)
+        self.assertTrue({"imb", "bn_mv1", "bn_mv3", "trig", "lat", "ask0"} <= cols)
         self.assertIn("fast_guards", {r[1] for r in storage.conn().execute("PRAGMA table_info(mk_windows)")})
 
     def test_schema_2_to_4_turns_on_new_variants(self):
@@ -412,14 +413,15 @@ class TestFast(Base):
         self.assertEqual(rt.get("variants"), ["A", "I", "K", "L", "S"])
         self.assertEqual(rt.get("live_variant"), "J")
 
-    def test_schema_8_or_9_to_10_turns_on_candidates(self):
+    def test_schema_8_or_9_to_11_turns_on_candidates_and_snipers(self):
         for cur in (8, 9):
             storage.set_setting("schema", cur)
             rt.set("variants", ["A", "I", "J", "S"])
             msg = rt.migrate(self.now)
             self.assertIn("v6.8", msg)
             self.assertIn("честная бумага", msg)
-            self.assertEqual(rt.get("variants"), ["A", "I", "J", "M", "N", "P", "S"])
+            self.assertIn("v6.9", msg)
+            self.assertEqual(rt.get("variants"), ["A", "I", "J", "M", "N", "P", "S", "T", "U", "V"])
             self.assertEqual(storage.get_setting("schema_since"), self.now)
             self.assertEqual(rt.migrate(self.now), "")
 
@@ -584,6 +586,185 @@ class TestRealLatency(Base):
         self.assertIn("снятие на рывке 0.90 с", ui.lat_line())
 
 
+class TestSnipers(Base):
+    """v6.9 — 🔫 снайперы-тейкеры: на рывке Binance покупают выигрывающую сторону по старой цене продажи, с
+    настоящей задержкой «долёта» до биржи и комиссией тейкера в цене."""
+
+    def setUp(self):
+        super().setUp()
+        from collections import deque
+        settings.PAPER_REAL_LAT = True
+        maker.shadow_samples.update(place=deque([0.2] * 20), cancel=deque([0.1] * 20),
+                                    cancel_move=deque([0.3] * 20), cancel_jump=deque([0.4] * 20))
+        atr_feed.put("btc", 100.0, self.now)
+        rt.set("variants", ["T"])
+        self.px = 90000.0
+
+    def jump(self, d=20.0):
+        """Цена Binance за 0.8 с уходит на d (±20 — 0.2 ATR) от текущей."""
+        h = binance_ws._hist.get("btc")
+        if not h or h[-1][0] < self.now - 0.8:
+            binance_ws.put("btc", self.px, self.now - 0.8)
+        self.px += d
+        binance_ws.put("btc", self.px, self.now)
+        maker.on_binance("btc", self.px, self.now)
+
+    def fills(self, v="T"):
+        return [x for x in storage.fills_between(0, self.now + 1) if x["variant"] == v]
+
+    def shots(self):
+        return [dict(r) for r in storage.conn().execute("SELECT * FROM mk_orders WHERE action='snipe' ORDER BY id")]
+
+    def test_hit_at_stale_ask_after_latency_with_fee(self):
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        self.jump()
+        self.assertEqual(len(maker._snipes), 1)
+        s = maker._snipes[0]
+        self.assertEqual((s["v"], s["side"], s["limit"], s["ask0"]), ("T", "Up", 0.52, 0.52))
+        self.assertAlmostEqual(s["due"] - self.now, 0.4, places=5)   # настоящая задержка на рывке (cancel_jump)
+        self.assertEqual(self.w.orders[("T", "Up")], None)        # в стакане снайпер не стоит
+        self.now += 0.3
+        maker.process_snipes(self.now)
+        self.assertEqual(self.fills(), [])                        # ещё «летит»
+        self.tick(0.2)
+        f = self.fills()
+        self.assertEqual(len(f), 1)
+        fee = 0.05 * 0.52 * 0.48
+        self.assertEqual((f[0]["side"], f[0]["shares"], f[0]["how"]), ("Up", 5.0, "тейкер"))
+        self.assertAlmostEqual(f[0]["price"], round(0.52 + fee, 6))
+        self.assertAlmostEqual(f[0]["usd"], round(5 * (0.52 + fee), 6))
+        self.assertAlmostEqual(f[0]["trig"], 0.2)
+        self.assertAlmostEqual(f[0]["lat"], 0.4)
+        self.assertAlmostEqual(f[0]["ask0"], 0.52)
+        sh = self.shots()
+        self.assertEqual((sh[0]["size"], sh[0]["price"]), (5.0, 0.52))
+        self.assertTrue(sh[0]["note"].startswith("взял · рывок 0.20 ATR · задержка 0.40 с · было 0.52 · стало 0.52"))
+        self.assertEqual(maker.snipe_stats["T"], {"try": 1, "hit": 1, "miss": 0})
+        maker.settle_window("btc", "15m", S, "Up", None, "gamma")
+        self.assertAlmostEqual(self.fills()[0]["pnl"], round(5 - 5 * (0.52 + fee), 6))   # комиссия — в итоге
+
+    def test_miss_when_price_ran_away_before_arrival(self):
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        self.jump()
+        self.now += 0.2
+        mirror(self.now, {0.53: 30}, {0.55: 20})                 # снайперы быстрее нас забрали 0.52
+        self.tick(0.3)
+        self.assertEqual(self.fills(), [])
+        sh = self.shots()
+        self.assertEqual(sh[0]["size"], 0.0)
+        self.assertIn("мимо · рывок 0.20 ATR · задержка 0.40 с · было 0.52 · стало 0.55", sh[0]["note"])
+        self.assertEqual(maker.snipe_stats["T"], {"try": 1, "hit": 0, "miss": 1})
+        self.assertIn("T 0 из 1 (0%)", maker.snipe_text())
+
+    def test_takes_only_what_is_left_and_v_pays_up_to_two_ticks(self):
+        rt.set("variants", ["T", "V"])
+        book(UP, {0.50: 30}, {0.52: 3, 0.53: 20}, self.now)
+        book(DN, {0.47: 20, 0.48: 3}, {0.50: 30}, self.now)
+        self.jump()
+        self.assertEqual(sorted(s["limit"] for s in maker._snipes), [0.52, 0.54])
+        self.tick(0.5)
+        t, v = self.fills("T"), self.fills("V")
+        self.assertEqual(t[0]["shares"], 3.0)                      # по 0.52 лежало только 3
+        self.assertAlmostEqual(t[0]["price"], round(0.52 + 0.05 * 0.52 * 0.48, 6))
+        cost = 3 * 0.52 + 2 * 0.53
+        fee = 3 * 0.05 * 0.52 * 0.48 + 2 * 0.05 * 0.53 * 0.47
+        self.assertEqual(v[0]["shares"], 5.0)
+        self.assertAlmostEqual(v[0]["price"], round((cost + fee) / 5, 6))
+
+    def test_u_is_the_fast_upper_bound(self):
+        rt.set("variants", ["U"])
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        self.jump(-20.0)                                          # падение — покупаем Down
+        s = maker._snipes[0]
+        self.assertEqual((s["side"], s["limit"]), ("Down", 0.50))
+        self.assertAlmostEqual(s["due"] - self.now, 0.05, places=5)
+        self.tick(0.1)
+        self.assertEqual(self.fills("U")[0]["side"], "Down")
+
+    def test_one_shot_per_side_per_jump_and_small_moves_ignored(self):
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        self.jump(10.0)                                           # 0.1 ATR — мало
+        self.assertEqual(maker._snipes, [])
+        self.jump()                                               # ещё +20 — уже 0.3 ATR за секунду
+        self.assertEqual(len(maker._snipes), 1)
+        self.now += 0.5
+        self.jump()                                               # тот же рывок через 0.5 с — пауза 2 с
+        self.assertEqual(len(maker._snipes) + len(self.fills()), 1)
+        self.now += 1.5
+        self.jump(-20.0)                                          # в другую сторону — можно
+        self.assertEqual(maker._snipes[-1]["side"], "Down")
+        self.now += 2.0
+        self.jump()
+        self.assertEqual(maker._snipes[-1]["side"], "Up")
+        self.assertEqual(maker.snipe_stats["T"]["try"], 3)
+
+    def test_no_shots_late_out_of_range_bad_book_or_off(self):
+        mirror(self.now, {0.96: 30}, {0.97: 20})                 # дороже 0.95
+        self.jump()
+        self.assertEqual(maker._snipes, [])
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        book(UP, {0.50: 30}, {0.52: 20}, self.now - 200)          # протухший стакан
+        self.jump()
+        self.assertEqual(maker._snipes, [])
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        self.now = self.w.end - 4                                 # меньше 5 с до конца
+        atr_feed.put("btc", 100.0, self.now)
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        self.jump()
+        self.assertEqual(maker._snipes, [])
+        self.now = S + 200
+        atr_feed.put("btc", 100.0, self.now)
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        rt.set("variants", ["J"])                                 # снайпер выключен
+        self.jump()
+        self.assertEqual(maker._snipes, [])
+
+    def test_window_limits_apply(self):
+        settings.SNIPE_MAX_USD = 5.0                             # свой лимит снайпера: набрали ≥ лимита — стоп
+        self.addCleanup(setattr, settings, "SNIPE_MAX_USD", 100.0)
+        rt.set("max_usd", 1.0)                                   # лимит мейкеров снайпера не касается
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+        self.jump()
+        self.tick(0.5)
+        self.now += 2.0
+        self.jump()                                               # $2.66 < $5 — ещё можно
+        self.tick(0.5)
+        self.now += 2.0
+        self.jump()                                               # $5.32 ≥ $5 — хватит
+        self.tick(0.5)
+        self.assertEqual(len(self.fills()), 2)
+        self.assertEqual(maker.snipe_stats["T"]["try"], 2)
+
+    def test_makers_unaffected_and_live_never_runs_a_sniper(self):
+        from src import live
+        rt.set("variants", ["J", "T"])
+        mirror(self.now, {0.60: 30}, {0.62: 20})
+        self.tick()
+        self.assertIsNotNone(self.w.orders[("J", "Up")])
+        self.assertIsNone(self.w.orders[("T", "Up")])
+        self.assertIsNone(self.w.orders[("T", "Down")])
+        rt.set("live_variant", "T")
+        self.assertEqual(maker.live_variant(), "J")
+        self.assertEqual(live.variant(), "J")
+        self.assertIn("🔫 снайпер", maker.variant_text("T"))
+        self.assertNotIn("T", live.LIVE_VARIANTS)
+
+    def test_schema_10_to_11_adds_snipers_keeps_since(self):
+        storage.set_setting("schema", 10)
+        storage.set_setting("schema_since", 123.0)
+        rt.set("variants", ["A", "I", "J", "S"])
+        msg = rt.migrate(self.now)
+        self.assertIn("v6.9", msg)
+        self.assertIn("снайпер", msg)
+        self.assertEqual(rt.get("variants"), ["A", "I", "J", "S", "T", "U", "V"])
+        self.assertEqual(storage.get_setting("schema_since"), 123.0)    # ⚔️ мейкеров считаем дальше с v6.8
+        self.assertEqual(rt.migrate(self.now), "")
+
+    def test_fee_rates(self):
+        self.assertAlmostEqual(maker.fee_rate("btc"), 0.05)
+        self.assertAlmostEqual(maker.fee_rate("eth"), 0.01)
+
+
 class TestStatsT(unittest.TestCase):
     def test_tstat(self):
         from src import stats
@@ -612,6 +793,12 @@ class TestFilesAndMenu(Base):
             self.assertIn(n, names)
         fills = zipfile.ZipFile(paths[0]).read("fills.csv").decode()
         self.assertIn("насквозь", fills)
+        self.assertIn("trig,lat,ask0", fills.splitlines()[0])
+        storage.order_event(self.now - 4 * 86400, "T", "btc", "15m", S, "Up", "snipe", 0.5, 0.0, 0.4, "старый")
+        storage.order_event(self.now, "T", "btc", "15m", S, "Up", "snipe", 0.5, 5.0, 0.4, "свежий")
+        orders = zipfile.ZipFile(reporting.build_files(self.now)[0]).read("orders.csv").decode()
+        self.assertIn("свежий", orders)
+        self.assertNotIn("старый", orders)                          # выстрелов много — в выгрузке 3 дня
 
     def test_inputs(self):
         self.assertIn("10", ui.apply_input("size", "10"))
@@ -664,7 +851,7 @@ class TestFilesAndMenu(Base):
         text, markup = run(ui.handle("va"))
         self.assertIn("Варианты", text)
         labels = [b.text for row in markup.inline_keyboard for b in row]
-        self.assertEqual([x[-1] for x in labels[:16]], list("AGIJKLMNPSFHCEBD"))
+        self.assertEqual([x[-1] for x in labels[:19]], list("AGIJKLMNPSTUVFHCEBD"))
         self.assertIn("G — как A + ⚡", text)
         run(ui.handle("vt:B"))
         self.assertIn("B", rt.get("variants"))
