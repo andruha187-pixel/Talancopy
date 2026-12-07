@@ -52,7 +52,7 @@ class Settings:
     # G — как A, но быстрые (снимают заявку стороны по рывку Binance за ~1 с, переставляют за 0.3 с);
     # H — как F, но быстрые; I — как G, и только когда покупателей на лучшей цене не меньше imb_min.
     # C, E (тест v2), B, D (первый тест) — выключены
-    MAKER_VARIANTS: str = os.getenv("MAKER_VARIANTS", "A,I,J,K,L,S")
+    MAKER_VARIANTS: str = os.getenv("MAKER_VARIANTS", "A,I,J,K,L,M,N,P,S")
 
     # --- Заявка ---
     # Акций в одной заявке (минимум биржи — 5). На каждую сторону (Up и Down) — одна заявка за раз.
@@ -132,11 +132,17 @@ class Settings:
     # 🏁 Гонка потоков (только замер): кто раньше приносит рывок BTC — фьючерсы Binance, лучшая цена, Coinbase,
     # стакан Polymarket. RACE_K_BIG — большой рывок, доля ATR(1m) за 1 с; малый — порог ⚡ варианта реала.
     RACE_ON: bool = os.getenv("RACE_ON", "true").lower() in ("1", "true", "yes", "on")
+    # v6.8: тест берёт у всех вариантов настоящие задержки биржи (постановка, снятие, перестановка, снятие на
+    # рывке — замер реала); false — как раньше (MAKER_LATENCY_SEC / MAKER_CANCEL_LATENCY_SEC, только у ⚡)
+    PAPER_REAL_LAT: bool = os.getenv("PAPER_REAL_LAT", "true").lower() in ("1", "true", "yes", "on")
     RACE_BOOKTICKER: bool = os.getenv("RACE_BOOKTICKER", "true").lower() in ("1", "true", "yes", "on")
     RACE_K_BIG: float = float(os.getenv("RACE_K_BIG", "0.15"))
     RACE_PM_SMALL: float = float(os.getenv("RACE_PM_SMALL", "0.015"))
     RACE_PM_BIG: float = float(os.getenv("RACE_PM_BIG", "0.03"))
-    BINANCE_FUT_WS_URL: str = os.getenv("BINANCE_FUT_WS_URL", "wss://fstream.binance.com/stream")
+    # Фьючерсы Binance с 2026 делят потоки по путям: лучшая цена (bookTicker) — /public, сделки (aggTrade) — /market;
+    # соединение без пути получает только /public (поэтому в v6.7 сделки фьючерсов не приходили).
+    BINANCE_FUT_PUBLIC_WS_URL: str = os.getenv("BINANCE_FUT_PUBLIC_WS_URL", "wss://fstream.binance.com/public/stream")
+    BINANCE_FUT_MARKET_WS_URL: str = os.getenv("BINANCE_FUT_MARKET_WS_URL", "wss://fstream.binance.com/market/stream")
     COINBASE_WS_URL: str = os.getenv("COINBASE_WS_URL", "wss://ws-feed.exchange.coinbase.com")
     COINBASE_ADV_WS_URL: str = os.getenv("COINBASE_ADV_WS_URL", "wss://advanced-trade-ws.coinbase.com")
     BINANCE_FUTURES_URL: str = os.getenv("BINANCE_FUTURES_URL", "https://fapi.binance.com")
