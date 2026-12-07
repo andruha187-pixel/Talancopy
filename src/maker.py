@@ -60,6 +60,12 @@ VARIANTS = {
               improve=True, sides="both", fast=True, imb=True, imb_min=0.70),
     "L": dict(name="как J, но ставим, только когда покупателей на лучшей цене явно больше (≥70%)", offset=0,
               improve=True, sides="both", fast=True, imb=True, fast_scale=1 / 3, imb_min=0.70),
+    "M": dict(name="как J, но не перебивает цену на тик — встаёт в очередь на лучшей покупке", offset=0,
+              improve=False, sides="both", fast=True, imb=True, fast_scale=1 / 3),
+    "N": dict(name="как J, но на тик ниже лучшей покупки", offset=-1, improve=False, sides="both", fast=True, imb=True,
+              fast_scale=1 / 3),
+    "P": dict(name="как J, но после рывка не ставит 10 с (а не 2 с)", offset=0, improve=True, sides="both", fast=True,
+              imb=True, fast_scale=1 / 3, fast_cool=10.0),
     "S": dict(name="тень реала: правило реального варианта, его лимиты и настоящие задержки биржи", shadow=True),
     "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
     "H": dict(name="как F, но быстрый ⚡", offset=0, improve=True, sides="fav", min_price=0.60, fast=True),
@@ -85,7 +91,7 @@ def variant_text(v: str) -> str:
     if v == "R":
         return f"R — 💰 реальные деньги (вариант {rt.get('live_variant')})"
     if v in VARIANTS and is_shadow(v):
-        return f"{v} — тень реала: правило {live_variant()}, лимиты реала, задержки биржи как у реала"
+        return f"{v} — тень реала: правило {live_variant()}, лимиты и рынки реала"
     if v in VARIANTS:
         return f"{v} — {VARIANTS[v]['name']}"
     return f"{v} — {OLD_VARIANTS.get(v, 'старый вариант')} (без паузы после исполнения)"
@@ -183,7 +189,13 @@ threat_hooks: list = []         # fn(окно, сторона, время, ва�
 shadow_lat = {"place": float(settings.SHADOW_PLACE_LAT), "cancel": float(settings.SHADOW_CANCEL_LAT)}
 # последние задержки реала (очередь из live): тень S берёт случайную из них — с настоящим разбросом и хвостами
 # (у реала 4% постановок и снятий дольше секунды), а не медиану
-shadow_samples: dict = {"place": None, "cancel": None}
+shadow_samples: dict = {"place": None, "cancel": None, "cancel_move": None, "cancel_jump": None}
+# Задержки биржи по умолчанию — замер реала 07.12 (40 квантилей): постановка; снятие обычное («условия кончились»);
+# перестановка; снятие на рывке (⚡ / 🛡 — на бирже в этот момент толчея: медиана 0.38 с против 0.14 с).
+# v6.8: тест берёт их у ВСЕХ вариантов (PAPER_REAL_LAT) — до этого бумага считала снятие на рывке за 0.15–0.2 с,
+# «успевала уйти» и не видела снайперов (на больших рывках у J/S/I/K — 0 покупок, у реала — 21 за 90 мин).
+DEFAULT_LAT: dict = {"place": [0.08, 0.08, 0.08, 0.08, 0.08, 0.09, 0.09, 0.09, 0.1, 0.1, 0.11, 0.11, 0.12, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.2, 0.21, 0.21, 0.22, 0.23, 0.24, 0.25, 0.26, 0.28, 0.3, 0.32, 0.35, 0.38, 0.44, 0.5, 0.62, 0.77, 0.95, 1.51], "cancel": [0.07, 0.07, 0.07, 0.07, 0.07, 0.08, 0.08, 0.08, 0.09, 0.09, 0.1, 0.1, 0.11, 0.11, 0.11, 0.12, 0.12, 0.13, 0.13, 0.13, 0.14, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.2, 0.21, 0.22, 0.23, 0.25, 0.27, 0.29, 0.32, 0.37, 0.46, 0.54, 0.72, 1.11], "cancel_move": [0.08, 0.11, 0.12, 0.14, 0.15, 0.17, 0.17, 0.18, 0.19, 0.2, 0.21, 0.21, 0.22, 0.23, 0.24, 0.25, 0.25, 0.27, 0.28, 0.29, 0.32, 0.33, 0.36, 0.37, 0.39, 0.42, 0.46, 0.5, 0.54, 0.56, 0.59, 0.61, 0.68, 0.72, 0.81, 0.91, 1.07, 1.19, 1.63, 1.9], "cancel_jump": [0.07, 0.07, 0.08, 0.08, 0.1, 0.11, 0.13, 0.14, 0.14, 0.17, 0.18, 0.19, 0.21, 0.23, 0.26, 0.28, 0.3, 0.34, 0.36, 0.37, 0.39, 0.43, 0.46, 0.5, 0.59, 0.61, 0.67, 0.67, 0.69, 0.8, 0.86, 0.89, 0.96, 1.02, 1.18, 1.29, 1.35, 1.82, 2.28, 2.61]}
+LAT_KINDS = tuple(DEFAULT_LAT)
 counters = {"trades": 0, "fills": 0, "since": time.time()}
 
 
@@ -197,15 +209,25 @@ def reset() -> None:
     _guard_until.clear(); _seen_trades.clear(); _markouts.clear()
     counters.update(trades=0, fills=0, since=_now())
     shadow_lat.update(place=float(settings.SHADOW_PLACE_LAT), cancel=float(settings.SHADOW_CANCEL_LAT))
-    shadow_samples.update(place=None, cancel=None)
+    shadow_samples.update(place=None, cancel=None, cancel_move=None, cancel_jump=None)
 
 
-def shadow_delay(kind: str) -> float:
-    """Задержка тени S: случайная из последних замеров реала (≥ 20), иначе медиана (настройки или прошлый запуск)."""
+def delay(kind: str) -> float:
+    """Задержка биржи: случайная из последних замеров реала (≥ 20), иначе — из замера 07.12 (DEFAULT_LAT)."""
     q = shadow_samples.get(kind)
     if q is not None and len(q) >= 20:
         return float(q[random.randrange(len(q))])
-    return float(shadow_lat[kind])
+    d = DEFAULT_LAT.get(kind) or DEFAULT_LAT["cancel"]
+    return float(d[random.randrange(len(d))])
+
+
+def shadow_delay(kind: str) -> float:
+    """Задержка тени S (то же, что у всех вариантов с v6.8)."""
+    return delay(kind)
+
+
+def real_lat() -> bool:
+    return bool(settings.PAPER_REAL_LAT)
 
 
 def window_start(tf: str, now: float) -> int:
@@ -421,25 +443,32 @@ def _log_order(w: Win, o: Order, action: str, note: str = "", now: float | None 
                             o.queue, note)
 
 
-def cancel(w: Win, key: tuple, note: str, now: float | None = None) -> None:
-    """Снять заявку. У ⚡ вариантов снятие доходит до биржи через MAKER_CANCEL_LATENCY_SEC — до этого заявку
-    ещё могут исполнить (как в жизни); у медленных A/F — сразу (как в прошлых версиях теста)."""
+def cancel(w: Win, key: tuple, note: str, now: float | None = None, kind: str = "cancel") -> None:
+    """Снять заявку. Снятие доходит до биржи не сразу — до этого заявку ещё могут исполнить (как в жизни).
+    kind — какая задержка: cancel (обычное), cancel_move (перестановка), cancel_jump (на рывке: ⚡ / 🛡).
+    v6.8 (PAPER_REAL_LAT): у всех вариантов — настоящие задержки реала; иначе — как раньше (MAKER_CANCEL_LATENCY_SEC
+    у ⚡ вариантов, у медленных A/F — сразу)."""
     o = w.orders.get(key)
     if o is None:
         return
     _log_order(w, o, "cancel", note, now)
     w.orders[key] = None
     sh = is_shadow(o.variant)
-    lat = shadow_delay("cancel") if sh else float(settings.MAKER_CANCEL_LATENCY_SEC)
     now = _now() if now is None else now
-    if (is_fast(o.variant) or sh) and lat > 0 and o.active_at <= now:
+    if real_lat():
+        lat = delay(kind)
+        dies = True
+    else:
+        lat = shadow_delay("cancel") if sh else float(settings.MAKER_CANCEL_LATENCY_SEC)
+        dies = is_fast(o.variant) or sh
+    if dies and lat > 0 and o.active_at <= now:
         o.cancel_at = now + lat
         w.dying.append(o)
 
 
-def cancel_window(w: Win, note: str, now: float | None = None) -> None:
+def cancel_window(w: Win, note: str, now: float | None = None, kind: str = "cancel") -> None:
     for k in _keys():
-        cancel(w, k, note, now)
+        cancel(w, k, note, now, kind)
 
 
 def cancel_all(asset: str | None = None, note: str = "") -> None:
@@ -451,7 +480,7 @@ def cancel_all(asset: str | None = None, note: str = "") -> None:
 def place(w: Win, key: tuple, price: float, size: float, now: float, moved: bool) -> Order:
     v, side = key
     queue = book_stream.level_size(w.tokens[side], "bid", price)     # встаём в конец очереди на этой цене
-    lat = shadow_delay("place") if is_shadow(v) else settings.MAKER_LATENCY_SEC
+    lat = delay("place") if (real_lat() or is_shadow(v)) else settings.MAKER_LATENCY_SEC
     o = Order(variant=v, side=side, price=price, size=size, queue=queue, placed=now, active_at=now + float(lat))
     w.orders[key] = o
     w.last_move[key] = now
@@ -495,7 +524,7 @@ def manage(w: Win, now: float) -> None:
                 continue
             place(w, key, price, size, now, moved=False)
         elif abs(o.price - price) > EPS and now - w.last_move[key] >= requote:
-            cancel(w, key, "переставляю", now)
+            cancel(w, key, "переставляю", now, "cancel_move")
             place(w, key, price, size, now, moved=True)
         elif o.active_at <= now:
             # очередь перед нами не может быть больше, чем стоит на уровне (отмены считаем позади нас)
@@ -643,7 +672,7 @@ def guard_check(now: float) -> None:
             for w in _wins.values():
                 if w.asset == asset and w.start <= now <= w.end:
                     w.guards += 1
-                    cancel_window(w, f"🛡 рывок {mv:.4g} за {window:g}с (ATR {atr:.4g})", now)
+                    cancel_window(w, f"🛡 рывок {mv:.4g} за {window:g}с (ATR {atr:.4g})", now, "cancel_jump")
 
 
 def on_binance(asset: str, price: float, ts: float) -> None:
@@ -675,8 +704,10 @@ def on_binance(asset: str, price: float, ts: float) -> None:
                 w.fast_guards += 1
             w.fast_base[side] = max(w.fast_base[side], until)
         for v in hit:
-            w.fast_until[(v, side)] = max(w.fast_until.get((v, side), 0.0), until)
-            cancel(w, (v, side), "⚡ рывок против стороны", now)
+            cool = spec(v).get("fast_cool")
+            u = until if cool is None else now + float(cool)
+            w.fast_until[(v, side)] = max(w.fast_until.get((v, side), 0.0), u)
+            cancel(w, (v, side), "⚡ рывок против стороны", now, "cancel_jump")
         for hook in threat_hooks:
             try:
                 hook(w, side, now, hit)

@@ -18,7 +18,7 @@ import logging
 import time
 
 from src import (atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, race, reporting, runtime_state,
-                 speed, storage, telegram_ui)
+                 selfcheck, speed, storage, telegram_ui)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("polymarket-maker-bot")
@@ -36,6 +36,9 @@ async def main():
             text = telegram_ui.startup_text()
             if migrated:
                 text += "\n\n" + migrated
+            sc = selfcheck.check()
+            if sc:
+                text += "\n\n" + sc
             await telegram_ui.notify(text)
         except Exception as exc:  # noqa: BLE001
             log.warning("Стартовое сообщение не ушло: %s", exc)

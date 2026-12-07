@@ -42,7 +42,7 @@ log = logging.getLogger("live")
 EPS = 1e-9
 MIN_ORDER = 5.0
 LIVE_VARIANT_KEY = "R"
-LIVE_VARIANTS = ("J", "L", "I", "K", "G", "A", "H", "F", "C", "E")
+LIVE_VARIANTS = ("J", "L", "M", "N", "P", "I", "K", "G", "A", "H", "F", "C", "E")
 DONE_STATUSES = {"MATCHED", "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "CANCELED_NOT_ENOUGH_BALANCE",
                  "CANCELED_MARKET_NOT_FOUND", "CANCELED_EXPIRED_ORDER", "CANCELED_ORDER_TIMED_OUT", "INVALID",
                  "UNMATCHED"}
@@ -87,7 +87,8 @@ _ghosts: list = []                      # [(до, ключ, цена, акций
 GHOST_SEC = 0.5
 _unsettled: dict = {}                   # ключ -> (номер, когда сняли): исполнение снятой ещё не сверено —
 UNSETTLED_MAX_SEC = 2.0                 # новую на этой стороне не ставим (иначе пропустим паузу после исполнения)
-_lat = {k: deque(maxlen=200) for k in ("place", "cancel", "check")}
+_lat = {k: deque(maxlen=200) for k in ("place", "cancel", "cancel_move", "cancel_jump", "check")}
+_lat_new = {k: 0 for k in _lat}             # новых замеров с последнего сохранения в базу
 _life: deque = deque(maxlen=200)        # сколько заявка простояла в стакане до решения снять
 _why: deque = deque(maxlen=3000)        # (когда, причина) снятий — что именно снимает заявку
 _by_oid: dict = {}                      # номер -> заявка (живые и снятые за 15 мин) — для потока биржи
@@ -133,6 +134,8 @@ def reset() -> None:
         s.clear()
     for q in (*_lat.values(), _life, _placed_ts):
         q.clear()
+    for k in _lat_new:
+        _lat_new[k] = 0
     state.update(hb_id="", hb_last=0.0, hb_busy=False, errors=0, last_error="", last_slow=0.0, balance=None,
                  balance_ts=0.0)
 
@@ -172,20 +175,33 @@ def _would_cross(exc_or_text) -> bool:
     return "cross" in t and ("post-only" in t or "post only" in t or "post_only" in t)
 
 
+def cancel_kind(reason: str) -> str:
+    """Какая это задержка снятия: на рывке (⚡ / 🛡 — на бирже толчея), перестановка или обычное."""
+    r = reason or ""
+    if r.startswith("⚡") or "⚡" in r or "🛡" in r:
+        return "cancel_jump"
+    if r.startswith("переставляю"):
+        return "cancel_move"
+    return "cancel"
+
+
 def _lat_add(kind: str, sec: float) -> None:
-    """Задержка биржи (от решения до ответа). Сами замеры — в тень реала S (берёт случайный), медианы — в
-    базу (переживают перезапуск)."""
+    """Задержка биржи (от решения до ответа). Сами замеры — в тест (все варианты берут случайный из последних),
+    медианы и последние 200 замеров — в базу (переживают перезапуск)."""
     if sec < 0 or sec > 30:
         return
     q = _lat[kind]
     q.append(sec)
-    if kind in ("place", "cancel"):
-        maker.shadow_samples[kind] = q              # тень берёт случайную из последних (с разбросом)
-    if kind in ("place", "cancel") and len(q) >= 5:
-        med = statistics.median(q)
-        maker.shadow_lat[kind] = med
-        if len(q) % 10 == 0:
-            storage.set_setting("lat:" + kind, round(med, 3))
+    if kind in maker.LAT_KINDS:
+        maker.shadow_samples[kind] = q              # тест берёт случайную из последних (с разбросом)
+        _lat_new[kind] += 1
+        if kind in ("place", "cancel") and len(q) >= 5:
+            maker.shadow_lat[kind] = statistics.median(q)
+        if _lat_new[kind] >= 20:
+            _lat_new[kind] = 0
+            storage.set_setting("lat_samples:" + kind, [round(x, 3) for x in q])
+            if kind in ("place", "cancel"):
+                storage.set_setting("lat:" + kind, round(statistics.median(q), 3))
 
 
 def lat_median(kind: str) -> float | None:
@@ -194,11 +210,19 @@ def lat_median(kind: str) -> float | None:
 
 
 def load_latency() -> None:
-    """Задержки, намеренные в прошлых запусках, — в тень реала S."""
+    """Задержки, намеренные в прошлых запусках, — в тест (без реала тест берёт их, а не замер 07.12)."""
     for kind in ("place", "cancel"):
         v = storage.get_setting("lat:" + kind)
         if v is not None:
             maker.shadow_lat[kind] = float(v)
+    for kind in maker.LAT_KINDS:
+        xs = storage.get_setting("lat_samples:" + kind)
+        if isinstance(xs, list) and xs:
+            q = _lat[kind]
+            q.clear()
+            q.extend(float(x) for x in xs[-q.maxlen:] if isinstance(x, (int, float)))
+            if len(q) >= 20:
+                maker.shadow_samples[kind] = q
 
 
 # ----------------------------------------------------------------- позиции ----
@@ -406,7 +430,7 @@ async def _cancel(key: tuple, reason: str, t_dec: float | None = None) -> bool:
                 _err("снятие", exc)
                 return False
         t1 = _now()
-        _lat_add("cancel", t1 - t0)
+        _lat_add(cancel_kind(reason), t1 - t0)
         if t0 >= o.placed:
             _life.append(t0 - o.placed)
         _ghosts.append((t1 + GHOST_SEC, key, o.price, max(0.0, o.size - o.matched)))
@@ -973,8 +997,9 @@ def latency_text(now: float | None = None) -> str:
     pl, ca = lat_median("place"), lat_median("cancel")
     if pl is None and ca is None:
         return ""
+    cj = lat_median("cancel_jump")
     s = ("⏱ биржа: заявка " + (f"{pl:.2f} с" if pl is not None else "—") + ", снятие "
-         + (f"{ca:.2f} с" if ca is not None else "—"))
+         + (f"{ca:.2f} с" if ca is not None else "—") + (f", на рывке {cj:.2f} с" if cj is not None else ""))
     if _life:
         n10 = sum(1 for t in _placed_ts if now - t <= 600)
         s += f"\n🕒 заявка стоит в стакане: медиана {statistics.median(_life):.1f} с; постановок за 10 мин: {n10}"

@@ -236,6 +236,17 @@ def live_event(ts: float, kind: str, slug: str = "", side: str = "", order_id: s
                    (ts, kind, slug, side, order_id, price, size, note[:500]))
 
 
+def fills_since(t0: float, asset: str = "btc", tf: str = "5m") -> list[dict]:
+    rows = conn().execute("SELECT variant, ts, side, mark30 FROM mk_fills WHERE ts>=? AND asset=? AND tf=? ORDER BY ts",
+                          (t0, asset, tf)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def race_since(t0: float) -> list[dict]:
+    rows = conn().execute("SELECT * FROM mk_race WHERE ts>=? ORDER BY ts", (t0,)).fetchall()
+    return [dict(r) for r in rows]
+
+
 def race_episode(ts: float, tier: str, sign: int, first: str, at_ms: dict, dur: float) -> None:
     """🏁 Эпизод гонки потоков: через сколько мс от первого сработал каждый поток (NULL — не сработал)."""
     conn().execute(f"INSERT INTO mk_race(ts, tier, dir, first, {', '.join(RACE_FEEDS)}, dur) "

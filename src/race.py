@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 import asyncio
+import bisect
 import json
 import logging
 import re
@@ -303,13 +304,31 @@ async def _coinbase_loop() -> None:
         backoff = min(120.0, backoff * 2)
 
 
+def load_recent(hours: float = 6.0, now: float | None = None) -> None:
+    """Эпизоды последних часов из базы — чтобы 📶 после перезапуска не начинался с нуля."""
+    now = _now() if now is None else now
+    if _done:
+        return
+    for r in storage.race_since(now - hours * 3600):
+        t0 = float(r["ts"])
+        t = {f: t0 + float(r[f]) / 1000.0 for f in FEEDS if r.get(f) is not None}
+        if t:
+            _done.append({"tier": r["tier"], "dir": int(r["dir"]), "t0": t0, "last": t0 + float(r["dur"] or 0),
+                          "t": t, "first": r["first"]})
+
+
 async def run_forever() -> None:
     if not settings.RACE_ON:
         return
-    jobs = []
-    streams = "btcusdt@aggTrade" + ("/btcusdt@bookTicker" if settings.RACE_BOOKTICKER else "")
-    jobs.append(_ws_loop(("fut", "fut_bt"), f"{settings.BINANCE_FUT_WS_URL}?streams={streams}",
-                         lambda raw: handle_binance(raw, "fut", "fut_bt")))
+    try:
+        load_recent()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("🏁 эпизоды из базы: %s", exc)
+    jobs = [_ws_loop(("fut",), f"{settings.BINANCE_FUT_MARKET_WS_URL}?streams=btcusdt@aggTrade",
+                     lambda raw: handle_binance(raw, "fut", "fut_bt"))]
+    if settings.RACE_BOOKTICKER:
+        jobs.append(_ws_loop(("fut_bt",), f"{settings.BINANCE_FUT_PUBLIC_WS_URL}?streams=btcusdt@bookTicker",
+                             lambda raw: handle_binance(raw, "fut", "fut_bt")))
     if settings.RACE_BOOKTICKER:
         jobs.append(_ws_loop(("spot_bt",), f"{settings.BINANCE_WS_URL}?streams=btcusdt@bookTicker",
                              lambda raw: handle_binance(raw, "spot", "spot_bt")))
@@ -333,6 +352,48 @@ def summary(tier: str = "big", hours: float = 6.0, now: float | None = None) -> 
             "lead_n": len(lead),
         }
     return out
+
+
+def jump_fills(hours: float = 3.0, now: float | None = None, tier: str = "small") -> tuple[int, dict]:
+    """Сколько покупок каждого варианта (BTC 5m) случилось на рывке против своей стороны: от 0.3 с до рывка (по
+    споту Binance — когда его видит ⚡) до 2 с после. Так снайперы видны в цифрах."""
+    now = _now() if now is None else now
+    t0 = now - hours * 3600
+    jumps = sorted((e["t"]["spot"], e["dir"]) for e in _done if e["tier"] == tier and e["t0"] >= t0 and "spot" in e["t"])
+    times = [j[0] for j in jumps]
+    res: dict = {}
+    for f in storage.fills_since(t0):
+        ts, bad = float(f["ts"]), (-1 if f["side"] == "Up" else 1)
+        hit = False
+        i = bisect.bisect_left(times, ts - 2.0)
+        while i < len(times) and times[i] <= ts + 0.3:
+            if jumps[i][1] == bad:
+                hit = True
+                break
+            i += 1
+        r = res.setdefault(f["variant"], {"n": 0, "hit": 0, "m30": []})
+        r["n"] += 1
+        if hit:
+            r["hit"] += 1
+            if f["mark30"] is not None:
+                r["m30"].append(float(f["mark30"]))
+    return len(jumps), res
+
+
+def jump_fills_text(hours: float = 3.0, now: float | None = None) -> str:
+    n, res = jump_fills(hours, now)
+    if not n or not res:
+        return ""
+    order = ["R", "S"] + [v for v in maker.VARIANTS if v != "S"]
+    parts = []
+    for v in order + sorted(set(res) - set(order)):
+        r = res.get(v)
+        if not r:
+            continue
+        m = f", через 30 с {statistics.mean(r['m30']) * 100:+.1f}¢" if r["m30"] else ""
+        parts.append(f"{v} {r['hit']} из {r['n']}{m}")
+    return (f"🎯 Покупки на рывке Binance против своей стороны (BTC 5m, {n} малых рывков за {hours:g} ч): "
+            + "; ".join(parts))
 
 
 def _lag_text(f: str) -> str:
@@ -387,4 +448,11 @@ def text(now: float | None = None, hours: float = 6.0) -> str:
     if not lines:
         lines.append("🏁 Гонка потоков: рывков пока не было (нужен ATR и хотя бы несколько минут)")
     lines.append(health_text(now))
+    try:
+        jf = jump_fills_text(now=now)
+    except Exception as exc:  # noqa: BLE001
+        jf = ""
+        log.warning("🎯 покупки на рывках: %s", exc)
+    if jf:
+        lines.append(jf)
     return "\n".join(lines)
