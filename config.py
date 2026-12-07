@@ -145,6 +145,11 @@ class Settings:
     SNIPE_MAX_USD: float = _get_float("SNIPE_MAX_USD", 100.0)
     # 🔫 Удержание тейкера биржей, с — если у рынка нет поля takerDelayMs (по документации сейчас 150 мс)
     TAKER_DELAY_SEC: float = _get_float("TAKER_DELAY_SEC", 0.15)
+    # 🔫 Снайпер не покупает дешевле (на бумаге покупки по 0.0–0.2 теряли 44–67%; минимум заявки $1 — 10 акций по 0.10)
+    SNIPE_MIN_PRICE: float = _get_float("SNIPE_MIN_PRICE", 0.20)
+    # 🧪 Пробные заявки для замера задержек (FAK-покупка по 0.01 — не исполняется): на рывке не чаще, спокойно — раз в
+    PROBE_JUMP_COOL_SEC: float = _get_float("PROBE_JUMP_COOL_SEC", 10.0)
+    PROBE_CALM_SEC: float = _get_float("PROBE_CALM_SEC", 30.0)
     RACE_BOOKTICKER: bool = os.getenv("RACE_BOOKTICKER", "true").lower() in ("1", "true", "yes", "on")
     RACE_K_BIG: float = float(os.getenv("RACE_K_BIG", "0.15"))
     RACE_PM_SMALL: float = float(os.getenv("RACE_PM_SMALL", "0.015"))
