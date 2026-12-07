@@ -24,6 +24,13 @@
   - выигрыш забирается вручную на сайте (Claim); автопогашение — LIVE_REDEEM=true (нужен Relayer API key).
 Исполнения пишутся в базу как вариант «R» и видны в 📊 рядом с тестом того же варианта —
 так сравниваем реальность с моделью.
+
+🔫 Снайпер (v7.0, live_variant T или V) — НЕ мейкер: в стакане не стоит. В тот же момент, что бумажный T (V),
+и по той же цене: рывок Binance ≥ 0.15 ATR → заявка FAK «купить выигрывающую сторону не дороже лимита, что не
+исполнилось — отменить» (place_market_order с max_price). Сумма — live_size акций по лимиту (не меньше $1),
+лимиты окна и стоп за сутки — те же; комиссия тейкера — в цене (fee × p × (1 − p) на акцию, сверху суммы).
+Каждый выстрел (попал / мимо, задержка, цены) — в live.csv (snipe), задержка — в бумажного T: как только
+настоящих выстрелов ≥ 20, бумага берёт их (удержание биржи в них уже есть).
 """
 from __future__ import annotations
 import asyncio
@@ -42,7 +49,7 @@ log = logging.getLogger("live")
 EPS = 1e-9
 MIN_ORDER = 5.0
 LIVE_VARIANT_KEY = "R"
-LIVE_VARIANTS = ("J", "L", "M", "N", "P", "I", "K", "G", "A", "H", "F", "C", "E")
+LIVE_VARIANTS = ("J", "T", "V", "L", "M", "N", "P", "I", "K", "G", "A", "H", "F", "C", "E")    # T, V — 🔫 снайпер
 DONE_STATUSES = {"MATCHED", "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "CANCELED_NOT_ENOUGH_BALANCE",
                  "CANCELED_MARKET_NOT_FOUND", "CANCELED_EXPIRED_ORDER", "CANCELED_ORDER_TIMED_OUT", "INVALID",
                  "UNMATCHED"}
@@ -87,7 +94,7 @@ _ghosts: list = []                      # [(до, ключ, цена, акций
 GHOST_SEC = 0.5
 _unsettled: dict = {}                   # ключ -> (номер, когда сняли): исполнение снятой ещё не сверено —
 UNSETTLED_MAX_SEC = 2.0                 # новую на этой стороне не ставим (иначе пропустим паузу после исполнения)
-_lat = {k: deque(maxlen=200) for k in ("place", "cancel", "cancel_move", "cancel_jump", "check")}
+_lat = {k: deque(maxlen=200) for k in ("place", "cancel", "cancel_move", "cancel_jump", "check", "taker")}
 _lat_new = {k: 0 for k in _lat}             # новых замеров с последнего сохранения в базу
 _life: deque = deque(maxlen=200)        # сколько заявка простояла в стакане до решения снять
 _why: deque = deque(maxlen=3000)        # (когда, причина) снятий — что именно снимает заявку
@@ -95,7 +102,10 @@ _by_oid: dict = {}                      # номер -> заявка (живые
 _seen_trades: dict = {}                 # номер сделки -> когда увидели (MINED/CONFIRMED той же сделки — пропуск)
 _orphans: list = []                     # [(когда, номер заявки, акций)]: исполнение пришло раньше ответа на постановку
 ORPHAN_SEC = 10.0
+SNIPE_RECHECK_SEC = 2.0                 # 🔫 выстрел отложен биржей — сверяем через столько
 stream = {"state": "", "since": 0.0, "events": 0, "fills": 0, "first": 0, "late": 0, "err": ""}
+shots = {"try": 0, "hit": 0, "miss": 0, "skip": 0, "err": 0}   # 🔫 выстрелы реала с запуска
+_warmed: set = set()                    # 🔫 окна, для которых SDK уже знает рынок (первый выстрел не ждёт)
 _stream_task = None
 _placed_ts: deque = deque(maxlen=1000)  # когда ставили (сколько постановок за 10 минут)
 state = {"hb_id": "", "hb_last": 0.0, "hb_busy": False, "errors": 0, "last_error": "", "last_slow": 0.0,
@@ -129,6 +139,8 @@ def reset() -> None:
     _orphans.clear()
     _why.clear()
     stream.update(state="", since=0.0, events=0, fills=0, first=0, late=0, err="")
+    shots.update(**{k: 0 for k in shots})
+    _warmed.clear()
     _day.update(ts=0.0, start=0.0, pnl=0.0)
     for s in (_busy, _loaded, _cleaned, _notified, _polling, _placing):
         s.clear()
@@ -146,7 +158,12 @@ def is_on() -> bool:
 
 def variant() -> str:
     v = rt.get("live_variant")
-    return v if v in maker.VARIANTS and not maker.is_shadow(v) and not maker.is_taker(v) else "J"
+    return v if v in maker.VARIANTS and not maker.is_shadow(v) else "J"
+
+
+def is_sniper() -> bool:
+    """🔫 Реал повторяет снайпера (T, V), а не мейкера."""
+    return maker.is_taker(variant())
 
 
 def markets() -> set:
@@ -277,6 +294,8 @@ def wanted_why(w, side: str, now: float, has_order: bool) -> tuple[float | None,
     """(цена, акций, "") реальной заявки на этой стороне или (None, 0, почему) — не ставить / снять."""
     if not is_on() or not rt.get("on") or (w.asset, w.tf) not in markets():     # ⏸ Пауза — тоже стоп
         return None, 0.0, "реал выключен или пауза"
+    if is_sniper():
+        return None, 0.0, "реал — снайпер, в стакане не стоит"
     if not maker.in_zone(w, now):
         return None, 0.0, "окно котирования кончилось"
     if maker.guarded(w.asset, now):
@@ -536,10 +555,14 @@ async def enable() -> str:
     state["balance"], state["balance_ts"] = bal, _now()
     if bal is not None and bal < float(settings.LIVE_MIN_BALANCE):
         return f"⚠️ На кошельке ${bal:.2f} — меньше ${settings.LIVE_MIN_BALANCE:g}, не включаю."
+    if is_sniper() and variant() not in rt.get("variants"):     # бумажный двойник нужен: реал стреляет вместе с ним
+        rt.set("variants", [x for x in maker.VARIANTS if x in list(rt.get("variants")) + [variant()]])
     rt.set("live_on", True)
     _cleaned.clear()
+    _warmed.clear()
     storage.live_event(_now(), "on", note=f"вариант {variant()}, рынки {','.join(rt.get('live_markets'))}")
-    return ("✅ Реальные заявки включены" + (f" (на кошельке ${bal:.2f})" if bal is not None else "") + "."
+    return ("✅ Реальные заявки включены" + (f" — 🔫 снайпер {variant()}" if is_sniper() else "")
+            + (f" (на кошельке ${bal:.2f})" if bal is not None else "") + "."
             + ("" if g else " Страну сервера проверить не получилось — посмотри 📶."))
 
 
@@ -650,6 +673,180 @@ async def redeem_due(now: float) -> None:
                 await _say(f"⚠️ Не получилось погасить выигрыш {slug}: {exc}. Забери вручную на сайте (Claim).")
 
 
+# ------------------------------------------------------------------ 🔫 снайпер ----
+
+def _px(x: float) -> str:
+    return f"{x:.4f}".rstrip("0").rstrip(".")
+
+
+def _ask_now(token: str) -> str:
+    a = book_stream.top_of_book(token)[2]
+    return f"{a:.2f}" if a is not None else "—"
+
+
+def on_snipe(w, v: str, side: str, token: str, limit: float, ask0: float, trig: float, now: float) -> None:
+    """Бумажный снайпер выстрелил (maker.snipe_hooks) — если реал повторяет этот вариант на этом рынке, стреляем
+    настоящей заявкой в тот же момент и по той же цене."""
+    if not is_on() or not rt.get("on") or not is_sniper() or v != variant() or (w.asset, w.tf) not in markets():
+        return
+    key = (w.key, side)
+    shots["try"] += 1
+    _load(w)
+    if key in _busy:                                    # прошлый выстрел по этой стороне ещё летит
+        shots["skip"] += 1
+        return
+    amount = math.floor(max(float(rt.get("live_size")) * limit, 1.0) * 100 + 1e-6) / 100     # $, до центов
+    est = amount / limit
+    fee = est * maker.fee_rate(w.asset) * limit * (1 - limit)
+    if (_pos.get(key, [0.0, 0.0])[0] + est > float(rt.get("live_max_shares")) + EPS
+            or _win_cost(w.key) + amount + fee > float(rt.get("live_max_usd")) + EPS):
+        shots["skip"] += 1                              # лимит окна
+        return
+    _busy.add(key)
+    coro = _fire(w, side, token, limit, ask0, trig, amount, now)
+    try:
+        _spawn(coro)
+    except RuntimeError as exc:                         # нет цикла событий
+        coro.close()
+        _busy.discard(key)
+        shots["err"] += 1
+        _err("выстрел", exc)
+
+
+def _snipe_fill(w, side: str, oid: str, sh: float, usd: float, t0: float, t1: float, trig: float, ask0: float,
+                limit: float, note: str = "") -> None:
+    """Выстрел реала исполнился: sh акций за usd (без комиссии) — в базу как R «тейкер», комиссия — в цене."""
+    key = (w.key, side)
+    px = usd / sh
+    fee = sh * maker.fee_rate(w.asset) * px * (1 - px)
+    price = round((usd + fee) / sh, 6)
+    shots["hit"] += 1
+    ctx = maker._context(w, side, t1)
+    fid = storage.fill_insert(ts=t1, variant=LIVE_VARIANT_KEY, asset=w.asset, tf=w.tf, start_ts=w.start, side=side,
+                              price=price, shares=round(sh, 4), usd=round(usd + fee, 6), t_left=round(w.end - t1, 1),
+                              how="тейкер", trig=trig, lat=round(t1 - t0, 3), ask0=ask0, **ctx)
+    p = _pos.setdefault(key, [0.0, 0.0])
+    p[0] += sh
+    p[1] += usd + fee
+    _last_fill[key] = t1
+    storage.live_event(t0, "snipe", w.slug, side, oid, limit, round(sh, 4),
+                       f"взял {sh:g} по {px:.3f} + комиссия ≈{fee / sh * 100:.2f}¢ (биржа: ${usd:.4f} за {sh:g}) · "
+                       f"⏱{t1 - t0:.2f} · рывок {trig:.2f} ATR · было {ask0:.2f}" + (f" · {note}" if note else ""))
+    for dt in maker.MARKOUTS:
+        maker._markouts.append((t1 + dt, fid, w.key, side, price, dt))
+
+
+async def _fire(w, side: str, token: str, limit: float, ask0: float, trig: float, amount: float, t0: float) -> None:
+    """Настоящий выстрел: FAK — купить не дороже limit на amount $, что не исполнилось сразу — отменить."""
+    key = (w.key, side)
+    info = f"рывок {trig:.2f} ATR · было {ask0:.2f} · лимит {limit:.2f}"
+    try:
+        c = await pm_client.get_client()
+        resp = await c.place_market_order(token_id=token, side="BUY", amount=f"{amount:.2f}", max_price=_px(limit),
+                                          order_type="FAK")
+        t1 = _now()
+        _lat_add("taker", t1 - t0)
+        ok = pm_client.field(resp, "ok")
+        status = str(pm_client.field(resp, "status", "") or "").lower()
+        oid = str(pm_client.field(resp, "order_id", "") or "")
+        if ok is not False and status == "matched":
+            usd = float(pm_client.field(resp, "making_amount", 0) or 0)
+            sh = float(pm_client.field(resp, "taking_amount", 0) or 0)
+            if sh > EPS and usd > EPS:
+                _snipe_fill(w, side, oid, sh, usd, t0, t1, trig, ask0, limit)
+                return
+        if ok is not False and status in ("delayed", "live") and oid:
+            storage.live_event(t0, "snipe", w.slug, side, oid, limit, 0.0,
+                               f"биржа ответила «{status}» — сверю через 2 с · ⏱{t1 - t0:.2f} · {info}")
+            _spawn(_snipe_check_later(w, side, oid, t0, trig, ask0, limit))
+            return
+        code = str(pm_client.field(resp, "code", "") or "")
+        msg = str(pm_client.field(resp, "message", "") or "")
+        if code == "not_enough_balance":
+            shots["err"] += 1
+            storage.live_event(t0, "reject", w.slug, side, oid, limit, 0.0, f"{code}: {msg}")
+            await disable("на кошельке не хватает денег на выстрел")
+            return
+        if ok is not False or code in ("fak_not_filled", "fok_not_filled", "unmatched") or "no orders found" in msg.lower():
+            shots["miss"] += 1
+            storage.live_event(t0, "snipe", w.slug, side, oid, limit, 0.0,
+                               f"мимо · ⏱{t1 - t0:.2f} · {info} · стало {_ask_now(token)}")
+            return
+        shots["err"] += 1
+        storage.live_event(t0, "reject", w.slug, side, oid, limit, 0.0, f"{code}: {msg}")
+        _err("отказ биржи на выстрел", f"{code}: {msg}")
+    except Exception as exc:  # noqa: BLE001
+        if "no orders found to match" in str(exc).lower():
+            shots["miss"] += 1
+            storage.live_event(t0, "snipe", w.slug, side, "", limit, 0.0,
+                               f"мимо · ⏱{_now() - t0:.2f} · {info} · стало {_ask_now(token)}")
+        else:
+            shots["err"] += 1
+            _err("выстрел", exc)
+    finally:
+        _busy.discard(key)
+
+
+async def _snipe_check_later(w, side: str, oid: str, t0: float, trig: float, ask0: float, limit: float) -> None:
+    """Биржа не ответила сразу итогом (delayed / live) — через 2 с смотрим, сколько исполнилось (по лимиту)."""
+    await asyncio.sleep(SNIPE_RECHECK_SEC)
+    try:
+        c = await pm_client.get_client()
+        od = await c.get_order(order_id=oid)
+        m = float(pm_client.field(od, "size_matched", 0) or 0)
+        if m > EPS:
+            _snipe_fill(w, side, oid, m, m * limit, t0, _now(), trig, ask0, limit, note="цена — по лимиту (сверка)")
+        else:
+            shots["miss"] += 1
+            storage.live_event(_now(), "snipe", w.slug, side, oid, limit, 0.0, "мимо (после сверки)")
+        status = str(pm_client.field(od, "status", "") or "").upper()
+        if status and status not in DONE_STATUSES:
+            try:
+                await c.cancel_order(order_id=oid)          # FAK висеть не должна — на всякий случай снимаем
+            except Exception as exc:  # noqa: BLE001
+                log.debug("🔫 снятие %s: %s", oid, exc)
+    except Exception as exc:  # noqa: BLE001
+        _err("сверка выстрела", exc)
+
+
+async def _prewarm(w) -> None:
+    """SDK узнаёт рынок (шаг цены, комиссию) при первой заявке — делаем это заранее подписью без отправки,
+    иначе первый выстрел в каждом окне ждал бы лишний запрос."""
+    try:
+        c = await pm_client.get_client()
+        fn = getattr(c, "create_limit_order", None)
+        if fn is None:
+            return
+        for t in w.tokens.values():
+            await fn(token_id=t, price="0.5", size="5", side="BUY")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("🔫 подготовка рынка %s: %s", w.slug, exc)
+
+
+async def _sniper_step(now: float) -> None:
+    """Реал — снайпер: заявок в стакане нет (остались от мейкера — снимаем), рынки готовим заранее."""
+    if _orders:
+        await cancel_everything("реал — снайпер")
+    for w in list(maker._wins.values()):
+        if (w.asset, w.tf) not in markets() or now > w.end:
+            continue
+        _load(w)
+        if w.key not in _warmed:
+            _warmed.add(w.key)
+            _spawn(_prewarm(w))
+    await check_day_loss(now)
+
+
+def shots_text() -> str:
+    if not shots["try"]:
+        return ""
+    n = shots["hit"] + shots["miss"]
+    return (f"🔫 выстрелов реала с запуска: {shots['try']}, попал {shots['hit']}"
+            + (f" из {n} ({shots['hit'] * 100 / n:.0f}%)" if n else "")
+            + (f", не стрелял (лимит окна / ещё летит) {shots['skip']}" if shots["skip"] else "")
+            + (f", ошибок {shots['err']}" if shots["err"] else ""))
+
+
 # -------------------------------------------------------------------- цикл ----
 
 def on_threat(w, side: str, now: float, variants=None) -> None:
@@ -737,6 +934,9 @@ async def step(now: float) -> None:
             await cancel_everything("реальные заявки выключены")
         return
     _spawn(heartbeat(now))
+    if is_sniper():
+        await _sniper_step(now)
+        return
     if _ghosts:
         _ghosts[:] = [g for g in _ghosts if g[0] > now]
     if len(_by_oid) > 500 or len(_seen_trades) > 2000:
@@ -966,6 +1166,8 @@ def stream_text() -> str:
 async def run_forever() -> None:
     if on_threat not in maker.threat_hooks:
         maker.threat_hooks.append(on_threat)
+    if on_snipe not in maker.snipe_hooks:
+        maker.snipe_hooks.append(on_snipe)
     book_stream.add_listener(on_book)
     load_latency()
     global _stream_task
@@ -995,11 +1197,13 @@ def latency_text(now: float | None = None) -> str:
     дёргается (так было до v6.5, когда он видел в стакане сам себя: медиана 0.04 с)."""
     now = _now() if now is None else now
     pl, ca = lat_median("place"), lat_median("cancel")
-    if pl is None and ca is None:
+    if pl is None and ca is None and lat_median("taker") is None:
         return ""
     cj = lat_median("cancel_jump")
+    tk = lat_median("taker")
     s = ("⏱ биржа: заявка " + (f"{pl:.2f} с" if pl is not None else "—") + ", снятие "
-         + (f"{ca:.2f} с" if ca is not None else "—") + (f", на рывке {cj:.2f} с" if cj is not None else ""))
+         + (f"{ca:.2f} с" if ca is not None else "—") + (f", на рывке {cj:.2f} с" if cj is not None else "")
+         + (f", 🔫 выстрел {tk:.2f} с (с удержанием биржи; замеров {len(_lat['taker'])})" if tk is not None else ""))
     if _life:
         n10 = sum(1 for t in _placed_ts if now - t <= 600)
         s += f"\n🕒 заявка стоит в стакане: медиана {statistics.median(_life):.1f} с; постановок за 10 мин: {n10}"
@@ -1014,6 +1218,14 @@ def status_line(now: float | None = None) -> str:
     mk = ", ".join(f"{a.upper()} {t}" for a, t in sorted(markets()))
     won = won_today(now)
     lt = latency_text(now)
+    if is_sniper():
+        extra = [x for x in (shots_text(),) if x]
+        return (f"💰 Реальные заявки: ✅ 🔫 снайпер {variant()} на {mk}, {rt.get('live_size'):g} акц. в выстреле; "
+                f"за сутки {day_pnl(now, fresh=True):+.2f}$"
+                + (f"; к получению на сайте (Claim) за сутки ${won:.2f}" if won > 0 else "")
+                + (f"\n{lt}" if lt else "")
+                + "".join(f"\n{x}" for x in extra)
+                + (f"\n⚠️ последняя ошибка: {state['last_error']}" if state["errors"] else ""))
     extra = [x for x in (stream_text(), why_text(now)) if x]
     return (f"💰 Реальные заявки: ✅ вариант {variant()} на {mk}, {rt.get('live_size'):g} акц.; "
             f"в стакане: {live}; за сутки {day_pnl(now, fresh=True):+.2f}$"

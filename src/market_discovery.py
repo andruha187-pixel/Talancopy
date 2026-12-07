@@ -16,6 +16,18 @@ from config import settings
 
 # slug -> condition id (нужен, чтобы погасить выигрыш)
 condition_ids: dict[str, str] = {}
+# slug -> задержка тейкера, мс (поле рынка takerDelayMs): на части рынков Up/Down заявку, которая сразу исполнится,
+# биржа держит 150–250 мс и только потом сводит со стаканом — за это время мейкеры успевают снять старые цены
+taker_delay_ms: dict[str, float] = {}
+
+
+def _taker_delay(event: dict) -> float | None:
+    market = event["markets"][0] if "markets" in event and event["markets"] else event
+    v = market.get("takerDelayMs")
+    try:
+        return None if v is None else max(0.0, float(v))
+    except (TypeError, ValueError):
+        return None
 
 
 def _expected_slug(asset: str, label: str, start_ts: int) -> str:
@@ -84,6 +96,9 @@ async def get_window_tokens(asset: str, label: str, start_ts: int) -> tuple[str,
     cid, (up_token, down_token), _start, _end = _extract_market_fields(event)
     if cid:
         condition_ids[slug] = cid
+    td = _taker_delay(event)
+    if td is not None:
+        taker_delay_ms[slug] = td
     return up_token, down_token
 
 

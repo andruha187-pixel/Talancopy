@@ -28,9 +28,12 @@
 
 🔫 Снайперы T/U/V (v6.9) — тейкеры, а не мейкеры: Binance за fast_window ушёл на ≥ 0.15 ATR — покупаем
 выигрывающую сторону по лучшей продаже, которая была в стакане в момент решения (лимит = она + snipe_slip
-тиков). Заявка доходит до биржи через задержку (T, V — случайная из наших настоящих задержек на рывке; U —
-0.05 с), и покупаем только то, что к этому моменту ещё лежит в стакане не дороже лимита. Комиссия тейкера
-(fee × p × (1 − p) на акцию) — в цене покупки, поэтому маркаут и итог — чистые.
+тиков). Сводят выстрел со стаканом через задержку: T, V — случайная из настоящих выстрелов реала (в них уже
+есть удержание биржи), пока их < 20 — наше снятие на рывке + удержание тейкера (v7.0: биржа держит такую заявку
+takerDelayMs рынка, 150–250 мс); U — 0.05 с + удержание. Покупаем только то, что к этому моменту ещё лежит в
+стакане не дороже лимита. Комиссия тейкера (fee × p × (1 − p) на акцию) — в цене покупки: маркаут и итог чистые.
+💰 Реал может повторять снайпера T или V (live_variant): в тот же момент и по той же цене — настоящей заявкой FAK
+(купить, что есть не дороже лимита, остаток отменить).
 
 🛡 Защита: цена монеты (Binance, иначе Chainlink) за guard_window секунд прошла
 ≥ guard_atr × ATR(1m) — снимаем все заявки по монете на guard_cooldown секунд.
@@ -75,12 +78,12 @@ VARIANTS = {
     "S": dict(name="тень реала: правило реального варианта, его лимиты и настоящие задержки биржи", shadow=True),
     # 🔫 v6.9 — снайперы (тейкеры): не стоят в стакане, а покупают по чужой старой цене на рывке Binance
     "T": dict(name="🔫 снайпер: рывок Binance ≥0.15 ATR — покупает выигрывающую сторону по старой цене продажи "
-                   "(тейкер, комиссия в цене), с нашей настоящей задержкой на рывке", taker=True, snipe_k=0.15,
-              snipe_lat="cancel_jump", snipe_slip=0),
-    "U": dict(name="🔫 как T, но задержка 0.05 с — если бы мы были самыми быстрыми (верхняя граница)", taker=True,
-              snipe_k=0.15, snipe_lat=0.05, snipe_slip=0),
+                   "(тейкер, комиссия в цене), с нашей настоящей задержкой и удержанием биржи", taker=True,
+              snipe_k=0.15, snipe_lat="taker", snipe_slip=0),
+    "U": dict(name="🔫 как T, но наша часть задержки 0.05 с — если бы мы были самыми быстрыми (верхняя граница)",
+              taker=True, snipe_k=0.15, snipe_lat=0.05, snipe_slip=0),
     "V": dict(name="🔫 как T, но доплачивает до 2 тиков сверх старой цены", taker=True, snipe_k=0.15,
-              snipe_lat="cancel_jump", snipe_slip=2),
+              snipe_lat="taker", snipe_slip=2),
     "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
     "H": dict(name="как F, но быстрый ⚡", offset=0, improve=True, sides="fav", min_price=0.60, fast=True),
     "C": dict(name="только фаворит", offset=0, improve=True, sides="fav"),
@@ -186,6 +189,7 @@ class Win:
     fast_until: dict = field(default_factory=dict)          # ⚡ (вариант, сторона) → под угрозой до
     fast_base: dict = field(default_factory=lambda: {s: 0.0 for s in SIDES})        # для счёта рывков (базовый порог)
     fast_guards: int = 0
+    taker_delay: float | None = None    # 🔫 удержание тейкера на этом рынке, с (поле рынка takerDelayMs)
 
     @property
     def key(self) -> tuple:
@@ -209,17 +213,19 @@ SNIPE_MIN_LEFT = 5.0            # в последние секунды окна 
 SNIPE_MIN_SHARES = 1.0          # досталось меньше — считаем промахом (крошки)
 _tasks: set = set()
 threat_hooks: list = []         # fn(окно, сторона, время, варианты) — ⚡ рывок Binance против стороны (реал)
+snipe_hooks: list = []          # fn(окно, вариант, сторона, токен, лимит, цена продажи, рывок, время) — 🔫 выстрел
 # Задержки биржи для тени реала S (от решения до ответа биржи): по умолчанию из настроек, потом — намеренные реалом
 shadow_lat = {"place": float(settings.SHADOW_PLACE_LAT), "cancel": float(settings.SHADOW_CANCEL_LAT)}
 # последние задержки реала (очередь из live): тень S берёт случайную из них — с настоящим разбросом и хвостами
 # (у реала 4% постановок и снятий дольше секунды), а не медиану
-shadow_samples: dict = {"place": None, "cancel": None, "cancel_move": None, "cancel_jump": None}
+shadow_samples: dict = {"place": None, "cancel": None, "cancel_move": None, "cancel_jump": None, "taker": None}
 # Задержки биржи по умолчанию — замер реала 07.12 (40 квантилей): постановка; снятие обычное («условия кончились»);
 # перестановка; снятие на рывке (⚡ / 🛡 — на бирже в этот момент толчея: медиана 0.38 с против 0.14 с).
 # v6.8: тест берёт их у ВСЕХ вариантов (PAPER_REAL_LAT) — до этого бумага считала снятие на рывке за 0.15–0.2 с,
 # «успевала уйти» и не видела снайперов (на больших рывках у J/S/I/K — 0 покупок, у реала — 21 за 90 мин).
 DEFAULT_LAT: dict = {"place": [0.08, 0.08, 0.08, 0.08, 0.08, 0.09, 0.09, 0.09, 0.1, 0.1, 0.11, 0.11, 0.12, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.2, 0.21, 0.21, 0.22, 0.23, 0.24, 0.25, 0.26, 0.28, 0.3, 0.32, 0.35, 0.38, 0.44, 0.5, 0.62, 0.77, 0.95, 1.51], "cancel": [0.07, 0.07, 0.07, 0.07, 0.07, 0.08, 0.08, 0.08, 0.09, 0.09, 0.1, 0.1, 0.11, 0.11, 0.11, 0.12, 0.12, 0.13, 0.13, 0.13, 0.14, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.2, 0.21, 0.22, 0.23, 0.25, 0.27, 0.29, 0.32, 0.37, 0.46, 0.54, 0.72, 1.11], "cancel_move": [0.08, 0.11, 0.12, 0.14, 0.15, 0.17, 0.17, 0.18, 0.19, 0.2, 0.21, 0.21, 0.22, 0.23, 0.24, 0.25, 0.25, 0.27, 0.28, 0.29, 0.32, 0.33, 0.36, 0.37, 0.39, 0.42, 0.46, 0.5, 0.54, 0.56, 0.59, 0.61, 0.68, 0.72, 0.81, 0.91, 1.07, 1.19, 1.63, 1.9], "cancel_jump": [0.07, 0.07, 0.08, 0.08, 0.1, 0.11, 0.13, 0.14, 0.14, 0.17, 0.18, 0.19, 0.21, 0.23, 0.26, 0.28, 0.3, 0.34, 0.36, 0.37, 0.39, 0.43, 0.46, 0.5, 0.59, 0.61, 0.67, 0.67, 0.69, 0.8, 0.86, 0.89, 0.96, 1.02, 1.18, 1.29, 1.35, 1.82, 2.28, 2.61]}
-LAT_KINDS = tuple(DEFAULT_LAT)
+# taker (v7.0) — выстрел снайпера реала: от решения до ответа биржи, уже вместе с её удержанием тейкера
+LAT_KINDS = tuple(DEFAULT_LAT) + ("taker",)
 counters = {"trades": 0, "fills": 0, "since": time.time()}
 
 
@@ -233,7 +239,7 @@ def reset() -> None:
     _guard_until.clear(); _seen_trades.clear(); _markouts.clear(); _snipes.clear(); snipe_stats.clear()
     counters.update(trades=0, fills=0, since=_now())
     shadow_lat.update(place=float(settings.SHADOW_PLACE_LAT), cancel=float(settings.SHADOW_CANCEL_LAT))
-    shadow_samples.update(place=None, cancel=None, cancel_move=None, cancel_jump=None)
+    shadow_samples.update(place=None, cancel=None, cancel_move=None, cancel_jump=None, taker=None)
 
 
 def delay(kind: str) -> float:
@@ -290,6 +296,8 @@ def add_window(asset: str, tf: str, start: int, up_token: str, down_token: str) 
     """Окно найдено: подписываемся на стакан, поднимаем уже купленное (после перезапуска)."""
     w = Win(asset=asset, tf=tf, start=int(start), end=int(start) + DUR[tf], slug=slug_of(asset, tf, start),
             tokens={"Up": up_token, "Down": down_token})
+    td = market_discovery.taker_delay_ms.get(w.slug)
+    w.taker_delay = None if td is None else td / 1000.0
     _wins[w.key] = w
     _token_map[up_token] = (w.key, "Up")
     _token_map[down_token] = (w.key, "Down")
@@ -719,10 +727,26 @@ def fee_rate(asset: str) -> float:
     return float(settings.TAKER_FEE_BTC if asset == "btc" else settings.TAKER_FEE_OTHER)
 
 
-def snipe_lat(v: str) -> float:
-    """Через сколько выстрел дойдёт до биржи: число из правила (U) или случайная из настоящих задержек вида (T, V)."""
-    lat = spec(v).get("snipe_lat", "cancel_jump")
-    return float(lat) if isinstance(lat, (int, float)) else delay(str(lat))
+def hold_sec(w: "Win | None") -> float:
+    """Удержание тейкера биржей (с): у рынка — из его поля takerDelayMs, нет данных — TAKER_DELAY_SEC. Заявку,
+    которая сразу исполнится, биржа держит это время и только потом сводит со стаканом (v7.0: в v6.9 бумага
+    этого не знала и считала, что выстрел исполняется сразу по прилёте)."""
+    if w is not None and w.taker_delay is not None:
+        return float(w.taker_delay)
+    return float(settings.TAKER_DELAY_SEC)
+
+
+def snipe_lat(v: str, w: "Win | None" = None) -> float:
+    """Через сколько после решения выстрел сведут со стаканом.
+    U: 0.05 с + удержание биржи. T, V: случайная из настоящих выстрелов реала (≥ 20 — в них удержание уже есть),
+    пока их нет — случайная из наших снятий на рывке + удержание."""
+    lat = spec(v).get("snipe_lat", "taker")
+    if isinstance(lat, (int, float)):
+        return float(lat) + hold_sec(w)
+    q = shadow_samples.get("taker")
+    if q is not None and len(q) >= 20:
+        return float(q[random.randrange(len(q))])
+    return delay("cancel_jump") + hold_sec(w)
 
 
 def snipers() -> list[str]:
@@ -757,10 +781,16 @@ def snipe_check(asset: str, chg: float, atr: float, now: float, on: list[str]) -
             if size <= 0:
                 continue
             w.last_move[key] = now
-            lat = snipe_lat(v)
+            lat = snipe_lat(v, w)
+            trig = round(abs(chg) / atr, 4)
             snipe_stats.setdefault(v, {"try": 0, "hit": 0, "miss": 0})["try"] += 1
             _snipes.append(dict(v=v, wkey=w.key, side=side, token=token, limit=limit, ask0=ask, size=size,
-                                due=now + lat, lat=lat, trig=round(abs(chg) / atr, 4)))
+                                due=now + lat, lat=lat, trig=trig))
+            for h in snipe_hooks:               # 💰 реал-снайпер стреляет в тот же момент, по той же цене
+                try:
+                    h(w, v, side, token, limit, ask, trig, now)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("🔫 реал: %s", exc)
 
 
 def process_snipes(now: float) -> None:
@@ -823,6 +853,22 @@ def _taker_fill(w: Win, v: str, side: str, q: float, price: float, now: float, *
     for dt in MARKOUTS:
         _markouts.append((now + dt, fid, w.key, side, price, dt))
     return fid
+
+
+def hold_text() -> str:
+    """Для 📶: какое удержание тейкера у рынков сейчас (из данных Polymarket) и что берёт бумага."""
+    seen = {}
+    for w in _wins.values():
+        seen.setdefault((w.asset, w.tf), w.taker_delay)
+    if not seen:
+        return ""
+    parts = [f"{a.upper()} {tf} " + (f"{d * 1000:.0f} мс" if d is not None else f"нет данных (считаю "
+                                     f"{float(settings.TAKER_DELAY_SEC) * 1000:.0f} мс)")
+             for (a, tf), d in sorted(seen.items())]
+    q = shadow_samples.get("taker")
+    src = (f"задержка выстрела — из {len(q)} настоящих выстрелов реала" if q is not None and len(q) >= 20 else
+           "задержка выстрела — наши снятия на рывке + удержание (настоящих выстрелов реала пока < 20)")
+    return "⏳ Удержание тейкера биржей: " + ", ".join(parts) + f". Бумажные снайперы: {src}."
 
 
 def snipe_text() -> str:
