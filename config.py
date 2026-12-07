@@ -143,6 +143,8 @@ class Settings:
     # 🔫 Лимит снайпера на окно ($ на обе стороны; заявка — MAKER_SIZE акций): у мейкеров $30, но больших рывков
     # ~6 в минуту — с таким лимитом снайпер стрелял бы только в начале окна
     SNIPE_MAX_USD: float = _get_float("SNIPE_MAX_USD", 100.0)
+    # 🔫 Удержание тейкера биржей, с — если у рынка нет поля takerDelayMs (по документации сейчас 150 мс)
+    TAKER_DELAY_SEC: float = _get_float("TAKER_DELAY_SEC", 0.15)
     RACE_BOOKTICKER: bool = os.getenv("RACE_BOOKTICKER", "true").lower() in ("1", "true", "yes", "on")
     RACE_K_BIG: float = float(os.getenv("RACE_K_BIG", "0.15"))
     RACE_PM_SMALL: float = float(os.getenv("RACE_PM_SMALL", "0.015"))
