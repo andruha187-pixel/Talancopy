@@ -51,8 +51,9 @@ class Settings:
     # A — лучшая цена покупки, обе стороны; F — фаворит от 0.60 (оба «медленные», как раньше — для сравнения);
     # G — как A, но быстрые (снимают заявку стороны по рывку Binance за ~1 с, переставляют за 0.3 с);
     # H — как F, но быстрые; I — как G, и только когда покупателей на лучшей цене не меньше imb_min.
-    # C, E (тест v2), B, D (первый тест) — выключены
-    MAKER_VARIANTS: str = os.getenv("MAKER_VARIANTS", "A,I,J,K,L,M,N,P,S")
+    # C, E (тест v2), B, D (первый тест) — выключены. 🔫 T, U, V (v6.9) — снайперы-тейкеры: на рывке Binance
+    # покупают выигрывающую сторону по старой цене продажи (T — наша задержка, U — 0.05 с, V — +2 тика)
+    MAKER_VARIANTS: str = os.getenv("MAKER_VARIANTS", "A,I,J,K,L,M,N,P,S,T,U,V")
 
     # --- Заявка ---
     # Акций в одной заявке (минимум биржи — 5). На каждую сторону (Up и Down) — одна заявка за раз.
@@ -135,6 +136,13 @@ class Settings:
     # v6.8: тест берёт у всех вариантов настоящие задержки биржи (постановка, снятие, перестановка, снятие на
     # рывке — замер реала); false — как раньше (MAKER_LATENCY_SEC / MAKER_CANCEL_LATENCY_SEC, только у ⚡)
     PAPER_REAL_LAT: bool = os.getenv("PAPER_REAL_LAT", "true").lower() in ("1", "true", "yes", "on")
+    # 🔫 Комиссия тейкера (снайперы T/U/V): fee × p × (1 − p) на акцию. С 21.11.2026 у BTC 5m/15m Up/Down — 0.05,
+    # у прочей крипты — 0.01; мейкер не платит.
+    TAKER_FEE_BTC: float = _get_float("TAKER_FEE_BTC", 0.05)
+    TAKER_FEE_OTHER: float = _get_float("TAKER_FEE_OTHER", 0.01)
+    # 🔫 Лимит снайпера на окно ($ на обе стороны; заявка — MAKER_SIZE акций): у мейкеров $30, но больших рывков
+    # ~6 в минуту — с таким лимитом снайпер стрелял бы только в начале окна
+    SNIPE_MAX_USD: float = _get_float("SNIPE_MAX_USD", 100.0)
     RACE_BOOKTICKER: bool = os.getenv("RACE_BOOKTICKER", "true").lower() in ("1", "true", "yes", "on")
     RACE_K_BIG: float = float(os.getenv("RACE_K_BIG", "0.15"))
     RACE_PM_SMALL: float = float(os.getenv("RACE_PM_SMALL", "0.015"))
