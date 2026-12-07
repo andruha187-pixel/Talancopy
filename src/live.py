@@ -146,7 +146,7 @@ def is_on() -> bool:
 
 def variant() -> str:
     v = rt.get("live_variant")
-    return v if v in maker.VARIANTS and not maker.is_shadow(v) else "J"
+    return v if v in maker.VARIANTS and not maker.is_shadow(v) and not maker.is_taker(v) else "J"
 
 
 def markets() -> set:

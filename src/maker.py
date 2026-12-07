@@ -26,6 +26,12 @@
     продажа опустилась до нашей, чаще это другой мейкер, и в жизни сделки не было бы (MAKER_CROSS_FILL).
 Сделки по токену Down переводим в цену Up (1 − p): стаканы Up и Down зеркальные.
 
+🔫 Снайперы T/U/V (v6.9) — тейкеры, а не мейкеры: Binance за fast_window ушёл на ≥ 0.15 ATR — покупаем
+выигрывающую сторону по лучшей продаже, которая была в стакане в момент решения (лимит = она + snipe_slip
+тиков). Заявка доходит до биржи через задержку (T, V — случайная из наших настоящих задержек на рывке; U —
+0.05 с), и покупаем только то, что к этому моменту ещё лежит в стакане не дороже лимита. Комиссия тейкера
+(fee × p × (1 − p) на акцию) — в цене покупки, поэтому маркаут и итог — чистые.
+
 🛡 Защита: цена монеты (Binance, иначе Chainlink) за guard_window секунд прошла
 ≥ guard_atr × ATR(1m) — снимаем все заявки по монете на guard_cooldown секунд.
 
@@ -67,6 +73,14 @@ VARIANTS = {
     "P": dict(name="как J, но после рывка не ставит 10 с (а не 2 с)", offset=0, improve=True, sides="both", fast=True,
               imb=True, fast_scale=1 / 3, fast_cool=10.0),
     "S": dict(name="тень реала: правило реального варианта, его лимиты и настоящие задержки биржи", shadow=True),
+    # 🔫 v6.9 — снайперы (тейкеры): не стоят в стакане, а покупают по чужой старой цене на рывке Binance
+    "T": dict(name="🔫 снайпер: рывок Binance ≥0.15 ATR — покупает выигрывающую сторону по старой цене продажи "
+                   "(тейкер, комиссия в цене), с нашей настоящей задержкой на рывке", taker=True, snipe_k=0.15,
+              snipe_lat="cancel_jump", snipe_slip=0),
+    "U": dict(name="🔫 как T, но задержка 0.05 с — если бы мы были самыми быстрыми (верхняя граница)", taker=True,
+              snipe_k=0.15, snipe_lat=0.05, snipe_slip=0),
+    "V": dict(name="🔫 как T, но доплачивает до 2 тиков сверх старой цены", taker=True, snipe_k=0.15,
+              snipe_lat="cancel_jump", snipe_slip=2),
     "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
     "H": dict(name="как F, но быстрый ⚡", offset=0, improve=True, sides="fav", min_price=0.60, fast=True),
     "C": dict(name="только фаворит", offset=0, improve=True, sides="fav"),
@@ -113,10 +127,15 @@ def is_shadow(v: str) -> bool:
     return bool(VARIANTS.get(v, {}).get("shadow"))
 
 
+def is_taker(v: str) -> bool:
+    """🔫 Снайпер (T, U, V): покупает по чужой цене на рывке, заявок в стакане не держит."""
+    return bool(VARIANTS.get(v, {}).get("taker"))
+
+
 def live_variant() -> str:
     """Правило, которое повторяет реал (и его тень S)."""
     v = rt.get("live_variant")
-    return v if v in VARIANTS and not is_shadow(v) else "J"
+    return v if v in VARIANTS and not is_shadow(v) and not is_taker(v) else "J"
 
 
 def spec(v: str) -> dict:
@@ -183,6 +202,11 @@ _pending: set = set()
 _guard_until: dict[str, float] = {}
 _seen_trades: dict[tuple, float] = {}
 _markouts: list = []                        # (когда, id исполнения, ключ окна, сторона, цена, через сколько)
+_snipes: list = []                          # 🔫 выстрелы снайперов, которые ещё «летят» до биржи
+snipe_stats: dict = {}                      # вариант → {"try", "hit", "miss"} с запуска
+SNIPE_COOL_SEC = 2.0            # после выстрела по стороне окна — пауза (один рывок — один выстрел)
+SNIPE_MIN_LEFT = 5.0            # в последние секунды окна не стреляем
+SNIPE_MIN_SHARES = 1.0          # досталось меньше — считаем промахом (крошки)
 _tasks: set = set()
 threat_hooks: list = []         # fn(окно, сторона, время, варианты) — ⚡ рывок Binance против стороны (реал)
 # Задержки биржи для тени реала S (от решения до ответа биржи): по умолчанию из настроек, потом — намеренные реалом
@@ -206,7 +230,7 @@ def _now() -> float:
 def reset() -> None:
     """Для тестов (заявки и окна; быстрые снятия — в окнах)."""
     _wins.clear(); _token_map.clear(); _discovery.clear(); _pending.clear()
-    _guard_until.clear(); _seen_trades.clear(); _markouts.clear()
+    _guard_until.clear(); _seen_trades.clear(); _markouts.clear(); _snipes.clear(); snipe_stats.clear()
     counters.update(trades=0, fills=0, since=_now())
     shadow_lat.update(place=float(settings.SHADOW_PLACE_LAT), cancel=float(settings.SHADOW_CANCEL_LAT))
     shadow_samples.update(place=None, cancel=None, cancel_move=None, cancel_jump=None)
@@ -429,6 +453,12 @@ def order_size(w: Win, side: str, variant: str = "A", price: float | None = None
             size = min(size, math.floor(room / price + 1e-9))
         size = float(math.floor(size + 1e-9))
         return size if size >= MIN_ORDER - EPS else 0.0
+    if is_taker(variant):
+        # 🔫 у снайпера свой лимит окна (SNIPE_MAX_USD на обе стороны): больших рывков ~6 в минуту, и с лимитом
+        # мейкера ($30) он стрелял бы только в первые минуты окна — а самое интересное как раз ближе к концу
+        if w.cost(variant) >= float(settings.SNIPE_MAX_USD) - EPS:
+            return 0.0
+        return float(rt.get("size"))
     size = float(rt.get("size"))
     size = min(size, float(rt.get("max_shares")) - w.pos[(variant, side)][0])
     if w.cost(variant) >= float(rt.get("max_usd")) - EPS:
@@ -499,6 +529,8 @@ def manage(w: Win, now: float) -> None:
     lm = live_markets()
     for key in _keys():
         v, side = key
+        if is_taker(v):                 # 🔫 снайперы заявок в стакане не держат
+            continue
         o = w.orders.get(key)
         if not active or v not in on_vars or (is_shadow(v) and (w.asset, w.tf) not in lm):
             if o is not None:
@@ -675,20 +707,159 @@ def guard_check(now: float) -> None:
                     cancel_window(w, f"🛡 рывок {mv:.4g} за {window:g}с (ATR {atr:.4g})", now, "cancel_jump")
 
 
+# ---------------------------------------------------------------- 🔫 снайпер ----
+# v6.9: «не можешь победить — присоединяйся». Реал терял деньги на рывках Binance: пока снятие его старой заявки
+# шло до биржи (0.38 с медиана), её забирали снайперы. Они зарабатывают на том, что стакан Polymarket отстаёт от
+# спота (медиана ≈0.5 с; в трети больших рывков он не сдвинулся и через 0.4 с). Бумажный снайпер проверяет, можем
+# ли так же мы — с нашей настоящей задержкой (T, V) и с идеальной (U), с комиссией тейкера.
+
+def fee_rate(asset: str) -> float:
+    """Коэффициент комиссии тейкера (fee × p × (1 − p) на акцию): BTC 5m/15m Up/Down — 0.05 (с 21.11.2026),
+    прочая крипта — 0.01. Мейкер не платит."""
+    return float(settings.TAKER_FEE_BTC if asset == "btc" else settings.TAKER_FEE_OTHER)
+
+
+def snipe_lat(v: str) -> float:
+    """Через сколько выстрел дойдёт до биржи: число из правила (U) или случайная из настоящих задержек вида (T, V)."""
+    lat = spec(v).get("snipe_lat", "cancel_jump")
+    return float(lat) if isinstance(lat, (int, float)) else delay(str(lat))
+
+
+def snipers() -> list[str]:
+    return [v for v in enabled_variants() if is_taker(v)]
+
+
+def snipe_check(asset: str, chg: float, atr: float, now: float, on: list[str]) -> None:
+    """Рывок Binance на chg (знак — направление): снайперы стреляют по выигрывающей стороне каждого окна монеты.
+    Лимит — лучшая продажа в момент решения (+ snipe_slip тиков); что купим — решится, когда выстрел «долетит»."""
+    hit = [v for v in on if abs(chg) >= float(spec(v).get("snipe_k", 0.15)) * atr]
+    if not hit:
+        return
+    side = "Up" if chg > 0 else "Down"
+    markets = enabled_markets()
+    lo, hi = float(rt.get("min_price")), float(rt.get("max_price"))
+    for w in list(_wins.values()):
+        if w.asset != asset or (w.asset, w.tf) not in markets or now < w.start or t_left(w, now) < SNIPE_MIN_LEFT:
+            continue
+        token = w.tokens[side]
+        if book_problem(token, now):
+            continue
+        _b, _bs, ask, _as = book_stream.top_of_book(token)
+        if ask is None or not (lo - EPS <= ask <= hi + EPS):
+            continue
+        tick = book_stream.tick_size(token) or 0.01
+        for v in hit:
+            key = (v, side)
+            if now - w.last_move[key] < SNIPE_COOL_SEC:
+                continue
+            limit = round(ask + int(spec(v).get("snipe_slip", 0)) * tick, 6)
+            size = order_size(w, side, v, limit)
+            if size <= 0:
+                continue
+            w.last_move[key] = now
+            lat = snipe_lat(v)
+            snipe_stats.setdefault(v, {"try": 0, "hit": 0, "miss": 0})["try"] += 1
+            _snipes.append(dict(v=v, wkey=w.key, side=side, token=token, limit=limit, ask0=ask, size=size,
+                                due=now + lat, lat=lat, trig=round(abs(chg) / atr, 4)))
+
+
+def process_snipes(now: float) -> None:
+    """Выстрелы, которые «долетели» до биржи: берём то, что к этому моменту лежит в стакане не дороже лимита."""
+    if not _snipes:
+        return
+    due = [s for s in _snipes if s["due"] <= now]
+    if not due:
+        return
+    _snipes[:] = [s for s in _snipes if s["due"] > now]
+    for s in due:
+        w = _wins.get(s["wkey"])
+        if w is not None:
+            _snipe_exec(w, s, now)
+
+
+def _snipe_exec(w: Win, s: dict, now: float) -> None:
+    v, side, token = s["v"], s["side"], s["token"]
+    st = snipe_stats.setdefault(v, {"try": 0, "hit": 0, "miss": 0})
+    bad = book_problem(token, now)
+    b = book_stream.get_book(token)
+    r = fee_rate(w.asset)
+    got = cost = fee = 0.0
+    if not bad:
+        for p, q in sorted(b["asks"].items()):
+            if p > s["limit"] + EPS or got >= s["size"] - EPS:
+                break
+            take = min(float(q), s["size"] - got)
+            got += take
+            cost += take * p
+            fee += take * r * p * (1 - p)
+    got = math.floor(got * 10000 + 1e-6) / 10000
+    ask_now = min(b["asks"]) if b and b.get("asks") else None
+    info = (f"рывок {s['trig']:.2f} ATR · задержка {s['lat']:.2f} с · было {s['ask0']:.2f} · стало "
+            + (f"{ask_now:.2f}" if ask_now is not None else "—") + f" · осталось {t_left(w, now):.0f} с")
+    if got < SNIPE_MIN_SHARES - EPS:
+        st["miss"] += 1
+        storage.order_event(now, v, w.asset, w.tf, w.start, side, "snipe", s["limit"], 0.0, round(s["lat"], 3),
+                            f"мимо · {info}" + (f" · {bad}" if bad else ""))
+        return
+    st["hit"] += 1
+    price = round((cost + fee) / got, 6)
+    _taker_fill(w, v, side, got, price, now, trig=s["trig"], lat=round(s["lat"], 3), ask0=s["ask0"])
+    storage.order_event(now, v, w.asset, w.tf, w.start, side, "snipe", s["limit"], got, round(s["lat"], 3),
+                        f"взял · {info} · по {cost / got:.3f} + комиссия {fee / got * 100:.2f}¢")
+
+
+def _taker_fill(w: Win, v: str, side: str, q: float, price: float, now: float, **extra) -> int:
+    """Записать покупку снайпера (цена — уже с комиссией): позиция, исполнение, маркауты."""
+    key = (v, side)
+    usd = round(q * price, 6)
+    w.last_fill[key] = now
+    w.pos[key][0] += q
+    w.pos[key][1] += usd
+    w.fills += 1
+    counters["fills"] += 1
+    fid = storage.fill_insert(ts=now, variant=v, asset=w.asset, tf=w.tf, start_ts=w.start, side=side, price=price,
+                              shares=q, usd=usd, t_left=round(t_left(w, now), 1), how="тейкер",
+                              **_context(w, side, now), **extra)
+    for dt in MARKOUTS:
+        _markouts.append((now + dt, fid, w.key, side, price, dt))
+    return fid
+
+
+def snipe_text() -> str:
+    """Для 📶: сколько выстрелов снайперов попало с запуска бота."""
+    on = snipers()
+    if not on:
+        return ""
+    parts = []
+    for v in on:
+        st = snipe_stats.get(v) or {}
+        n, h = st.get("try", 0), st.get("hit", 0)
+        parts.append(f"{v} {h} из {n}" + (f" ({h * 100 / n:.0f}%)" if n else ""))
+    return ("🔫 Снайперы — попаданий из выстрелов с запуска: " + ", ".join(parts)
+            + ". Итог и маркаут (уже за вычетом комиссии) — в 📊.")
+
+
 def on_binance(asset: str, price: float, ts: float) -> None:
     """⚡ Каждая сделка Binance: цена за fast_window секунд ушла на ≥ порог варианта × ATR — сторона, против
     которой ушла цена (рост — Down, падение — Up), у этого быстрого варианта снимается и fast_cool секунд не
-    ставится. Порог: общий fast_atr (G, I, K), у J — в 3 раза меньше."""
-    base = float(rt.get("fast_atr"))
-    if base <= 0:
-        return
+    ставится. Порог: общий fast_atr (G, I, K), у J — в 3 раза меньше. 🔫 Снайперы на том же ходе стреляют по
+    выигрывающей стороне (свой порог snipe_k)."""
     now = _now()
+    process_snipes(now)                         # 🔫 выстрелы, которым пора «долететь» до биржи
+    base = float(rt.get("fast_atr"))
+    shooters = snipers()
+    if base <= 0 and not shooters:
+        return
     # ход считаем по часам Binance (время сделки) — расхождение часов сервера не ломает защиту
     chg = binance_ws.change(asset, float(rt.get("fast_window")), ts if ts and abs(ts - now) < 30 else now)
     if chg is None:
         return
     atr = atr_feed.get(asset, now)
     if not atr:
+        return
+    if shooters:
+        snipe_check(asset, chg, atr, now, shooters)
+    if base <= 0:
         return
     hit = {v for v in VARIANTS if is_fast(v) and abs(chg) >= fast_k(v) * atr}
     if not hit:
@@ -855,6 +1026,7 @@ async def confirm_due(now: float) -> None:
 def step(now: float) -> None:
     """Один проход: окна, защита, заявки, исполнения по стакану, путь, маркауты."""
     ensure_windows(now)
+    process_snipes(now)
     guard_check(now)
     for w in list(_wins.values()):
         if now < w.start:

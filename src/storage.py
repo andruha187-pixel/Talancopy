@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS mk_fills (
     usd REAL,
     t_left REAL, how TEXT, queue_before REAL, bid REAL, ask REAL, opp_bid REAL, opp_ask REAL,
     cl_price REAL, strike REAL, atr REAL, bn_price REAL, mark5 REAL, mark30 REAL, won INTEGER, pnl REAL,
-    imb REAL, bn_mv1 REAL, bn_mv3 REAL
+    imb REAL, bn_mv1 REAL, bn_mv3 REAL, trig REAL, lat REAL, ask0 REAL
 );
 CREATE INDEX IF NOT EXISTS idx_mkf_ts ON mk_fills(ts);
 CREATE INDEX IF NOT EXISTS idx_mkf_win ON mk_fills(asset, tf, start_ts);
@@ -74,9 +74,11 @@ WINDOW_FIELDS = ("end_ts", "slug", "strike", "cl_end", "outcome", "gamma_outcome
                  "fills", "by_var", "settled_ts", "path", "fast_guards")
 FILL_FIELDS = ("ts", "variant", "asset", "tf", "start_ts", "side", "price", "shares", "usd", "t_left", "how", "queue_before",
                "bid", "ask", "opp_bid", "opp_ask", "cl_price", "strike", "atr", "bn_price", "mark5", "mark30",
-               "won", "pnl", "imb", "bn_mv1", "bn_mv3")
+               "won", "pnl", "imb", "bn_mv1", "bn_mv3", "trig", "lat", "ask0")
 # Колонки, добавленные после первых версий: база на постоянном томе получает их при старте
-ADDED_COLUMNS = {"mk_fills": (("imb", "REAL"), ("bn_mv1", "REAL"), ("bn_mv3", "REAL")),
+# trig / lat / ask0 (v6.9) — у покупок снайпера: рывок в ATR, задержка выстрела, цена продажи в момент решения
+ADDED_COLUMNS = {"mk_fills": (("imb", "REAL"), ("bn_mv1", "REAL"), ("bn_mv3", "REAL"), ("trig", "REAL"),
+                              ("lat", "REAL"), ("ask0", "REAL")),
                  "mk_windows": (("fast_guards", "INTEGER DEFAULT 0"),)}
 
 

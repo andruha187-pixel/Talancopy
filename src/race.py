@@ -388,7 +388,7 @@ def jump_fills_text(hours: float = 3.0, now: float | None = None) -> str:
     parts = []
     for v in order + sorted(set(res) - set(order)):
         r = res.get(v)
-        if not r:
+        if not r or maker.is_taker(v):          # 🔫 снайперы покупают по ходу рывка — им этот счёт не нужен
             continue
         m = f", через 30 с {statistics.mean(r['m30']) * 100:+.1f}¢" if r["m30"] else ""
         parts.append(f"{v} {r['hit']} из {r['n']}{m}")

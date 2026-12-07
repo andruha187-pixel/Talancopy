@@ -8,7 +8,9 @@
                  переставляли заявки, срабатывания защиты, купленное по сторонам, итог;
   paths.csv    — путь окна каждые REC_STEP_SEC секунд: [секунд до конца, bid Up, ask Up, bid Down,
                  ask Down, объём bid Up, объём ask Up, Chainlink, Binance, ATR, наша заявка Up, наша Down];
-  orders.csv   — заявки, снятые 🛡 защитой (обычные постановки и перестановки — счётчиками в windows.csv);
+  orders.csv   — заявки, снятые 🛡 защитой (обычные постановки и перестановки — счётчиками в windows.csv), и
+                 🔫 выстрелы снайперов T/U/V (action snipe: попал / мимо, рывок, задержка, цена до и после) —
+                 за последние ORDERS_DAYS дня (выстрелов ~2 тыс. в час);
   guard.csv    — срабатывания 🛡 защиты;
   live.csv     — 💰 журнал реальных заявок: поставил / снял / исполнилась / отказ биржи / ошибка / вкл-выкл;
   redeem.csv   — погашение выигрыша по окнам;
@@ -35,6 +37,7 @@ _LAST_DAY_KEY = "last_day_report"
 
 
 PATH_DAYS = 7          # путь окон в выгрузке — за последние N дней (в базе — KEEP_DAYS)
+ORDERS_DAYS = 3        # журнал заявок и выстрелов в выгрузке — за последние N дней
 
 
 def _write(z: zipfile.ZipFile, name: str, cur) -> int:
@@ -65,7 +68,8 @@ def build_files(now: float | None = None) -> list[str]:
         _write(z, "windows.csv", c.execute(f"SELECT {', '.join(wcols)} FROM mk_windows ORDER BY start_ts"))
         _write(z, "paths.csv", c.execute("SELECT asset, tf, start_ts, path FROM mk_windows WHERE path IS NOT NULL "
                                          "AND start_ts>=? ORDER BY start_ts", (int(now - PATH_DAYS * 86400),)))
-        _write(z, "orders.csv", c.execute("SELECT * FROM mk_orders ORDER BY id"))
+        _write(z, "orders.csv", c.execute("SELECT * FROM mk_orders WHERE ts>=? ORDER BY id",
+                                          (now - ORDERS_DAYS * 86400,)))
         _write(z, "guard.csv", c.execute("SELECT * FROM mk_guard ORDER BY id"))
         _write(z, "live.csv", c.execute("SELECT * FROM mk_live ORDER BY id"))
         _write(z, "redeem.csv", c.execute("SELECT * FROM mk_redeem ORDER BY ts"))
