@@ -17,6 +17,7 @@
   - исполнение сверяем по самой заявке (size_matched) раз в ~0.5 с — в фоне, снятию это не мешает;
     после снятия — обязательно (тоже в фоне: новая заявка при перестановке не ждёт сверки старой);
   - рывок или конец условий, пока заявка ещё ставится, — снимаем сразу, как только биржа вернёт её номер;
+  - изменился стакан окна — условия проверяем сразу (не ждём шага цикла), кончились — снимаем;
   - задержки биржи (постановка, снятие) меряем и показываем; тень реала S в тесте живёт с ними же;
   - выигрыш забирается вручную на сайте (Claim); автопогашение — LIVE_REDEEM=true (нужен Relayer API key).
 Исполнения пишутся в базу как вариант «R» и видны в 📊 рядом с тестом того же варианта —
@@ -39,7 +40,7 @@ log = logging.getLogger("live")
 EPS = 1e-9
 MIN_ORDER = 5.0
 LIVE_VARIANT_KEY = "R"
-LIVE_VARIANTS = ("I", "J", "K", "G", "A", "H", "F", "C", "E")
+LIVE_VARIANTS = ("J", "L", "I", "K", "G", "A", "H", "F", "C", "E")
 DONE_STATUSES = {"MATCHED", "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "CANCELED_NOT_ENOUGH_BALANCE",
                  "CANCELED_MARKET_NOT_FOUND", "CANCELED_EXPIRED_ORDER", "CANCELED_ORDER_TIMED_OUT", "INVALID",
                  "UNMATCHED"}
@@ -72,6 +73,7 @@ _polling: set = set()                   # сверка исполнения в �
 _placing: set = set()                   # постановка в полёте
 _cancel_asap: dict = {}                 # ключ -> причина: снять, как только постановка вернёт номер
 _nf: dict = {}                          # номер заявки -> сколько раз подряд биржа её «не знает»
+_tok: dict = {}                         # токен -> ключ окна (для мгновенной реакции на стакан)
 _lat = {k: deque(maxlen=200) for k in ("place", "cancel", "check")}
 state = {"hb_id": "", "hb_last": 0.0, "hb_busy": False, "errors": 0, "last_error": "", "last_slow": 0.0,
          "balance": None, "balance_ts": 0.0}
@@ -97,7 +99,7 @@ def _now() -> float:
 
 def reset() -> None:
     """Для тестов."""
-    for d in (_orders, _pos, _last_fill, _backoff, _cancel_asap, _nf):
+    for d in (_orders, _pos, _last_fill, _backoff, _cancel_asap, _nf, _tok):
         d.clear()
     for s in (_busy, _loaded, _cleaned, _notified, _polling, _placing):
         s.clear()
@@ -113,7 +115,7 @@ def is_on() -> bool:
 
 def variant() -> str:
     v = rt.get("live_variant")
-    return v if v in maker.VARIANTS else "I"
+    return v if v in maker.VARIANTS and not maker.is_shadow(v) else "J"
 
 
 def markets() -> set:
@@ -175,6 +177,8 @@ def _load(w) -> None:
     if w.key in _loaded:
         return
     _loaded.add(w.key)
+    for t in w.tokens.values():
+        _tok[t] = w.key
     for f in storage.fills_for_window(w.asset, w.tf, w.start):
         if f["variant"] != LIVE_VARIANT_KEY:
             continue
@@ -527,6 +531,39 @@ def on_threat(w, side: str, now: float, variants=None) -> None:
             _busy.discard(key)
 
 
+def _react(w, side: str, now: float) -> None:
+    """Условия для стороны кончились — снимаем сейчас (или сразу после постановки, если она в полёте)."""
+    key = (w.key, side)
+    if key in _placing:
+        if wanted(w, side, now, has_order=True)[0] is None:
+            _cancel_asap.setdefault(key, "условия закончились")
+        return
+    if key not in _orders or key in _busy:
+        return
+    if wanted(w, side, now, has_order=True)[0] is None:
+        _busy.add(key)
+        try:
+            _spawn(_cancel(key, "условия закончились", t_dec=now))
+        except RuntimeError:            # нет цикла (тесты без asyncio)
+            _busy.discard(key)
+
+
+def on_book(asset_id, recv_ms=None, server_ms=None) -> None:
+    """Стакан нашего окна изменился — проверяем условия сразу, не дожидаясь шага цикла (стаканы Up и Down —
+    зеркала, поэтому смотрим обе стороны)."""
+    if not is_on():
+        return
+    wkey = _tok.get(asset_id)
+    if wkey is None or not (_orders or _placing):
+        return
+    w = maker._wins.get(wkey)
+    if w is None or (w.asset, w.tf) not in markets():
+        return
+    now = _now()
+    for side in maker.SIDES:
+        _react(w, side, now)
+
+
 async def _poll(key: tuple, o: LOrder) -> None:
     """Сверка исполнения в фоне. «Не найдена» в первые секунды — биржа ещё не завела заявку, это не ошибка;
     не найдена 3 раза подряд и дольше 5 с — заявки на бирже нет, убираем."""
@@ -609,6 +646,7 @@ async def slow(now: float) -> None:
 async def run_forever() -> None:
     if on_threat not in maker.threat_hooks:
         maker.threat_hooks.append(on_threat)
+    book_stream.add_listener(on_book)
     load_latency()
     while True:
         now = _now()
@@ -619,7 +657,7 @@ async def run_forever() -> None:
                 await slow(now)
         except Exception as exc:  # noqa: BLE001
             log.exception("💰 ошибка цикла: %s", exc)
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(float(settings.LIVE_LOOP_SEC))
 
 
 # ------------------------------------------------------------------ тексты ----

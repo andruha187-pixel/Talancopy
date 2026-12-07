@@ -57,6 +57,8 @@ VARIANTS = {
               fast_scale=1 / 3),
     "K": dict(name="как I, но ставим, только когда покупателей на лучшей цене явно больше (≥70%)", offset=0,
               improve=True, sides="both", fast=True, imb=True, imb_min=0.70),
+    "L": dict(name="как J, но ставим, только когда покупателей на лучшей цене явно больше (≥70%)", offset=0,
+              improve=True, sides="both", fast=True, imb=True, fast_scale=1 / 3, imb_min=0.70),
     "S": dict(name="тень реала: правило реального варианта, его лимиты и настоящие задержки биржи", shadow=True),
     "F": dict(name="фаворит от 0.60", offset=0, improve=True, sides="fav", min_price=0.60),
     "H": dict(name="как F, но быстрый ⚡", offset=0, improve=True, sides="fav", min_price=0.60, fast=True),
@@ -107,7 +109,7 @@ def is_shadow(v: str) -> bool:
 def live_variant() -> str:
     """Правило, которое повторяет реал (и его тень S)."""
     v = rt.get("live_variant")
-    return v if v in VARIANTS and not is_shadow(v) else "I"
+    return v if v in VARIANTS and not is_shadow(v) else "J"
 
 
 def spec(v: str) -> dict:

@@ -29,8 +29,8 @@ def _tfs(raw: str) -> list:
     return [t for t in (a.strip().lower() for a in (raw or "").split(",")) if t in TFS]
 
 
-VARIANT_KEYS = "AGIJKSFHCEBD"
-SCHEMA = 5                      # 2 — пауза (06.12); 3 — быстрые G/H/I; 4 — J, K; 5 — тень реала S (07.12)
+VARIANT_KEYS = "AGIJKLSFHCEBD"
+SCHEMA = 6                      # 2 — пауза (06.12); 3 — быстрые G/H/I; 4 — J, K; 5 — тень реала S; 6 — L, реал J
 
 
 def _variants(raw: str) -> list:
@@ -65,7 +65,7 @@ def defaults() -> dict:
         "cool15": float(settings.MAKER15_COOLDOWN_SEC),
         "cross_fill": bool(settings.MAKER_CROSS_FILL),
         "live_on": bool(settings.LIVE_ON),
-        "live_variant": (settings.LIVE_VARIANT or "I").strip().upper()[:1] or "I",
+        "live_variant": (settings.LIVE_VARIANT or "J").strip().upper()[:1] or "J",
         "live_markets": _markets(settings.LIVE_MARKETS) or ["btc:5m"],
         "live_size": float(settings.LIVE_SIZE),
         "live_max_shares": float(settings.LIVE_MAX_SHARES),
@@ -131,24 +131,39 @@ def migrate(now: float) -> str:
     if cur == SCHEMA:
         return ""
     c = storage.conn()
+    if cur == 5:
+        storage.set_setting("schema", SCHEMA)
+        storage.set_setting("schema_since", now)
+        reset_cache()
+        on = [v for v in get("variants") if v not in ("G", "L")]
+        set("variants", [v for v in VARIANT_KEYS if v in on + ["L"]])
+        if storage.get_setting("rt:live_variant") in (None, "I", "H", "C"):
+            set("live_variant", "J")
+        return ("🧪 Обновление v6.2: ночью лидер — J (как I, но ⚡ чувствительнее): с 22:10 +3.9% на BTC 5m, после "
+                "его покупок цена растёт на 1.0¢ за 5 с. Реал и его тень S теперь повторяют J. Реал реагирует на "
+                "изменение стакана мгновенно, а не раз в 0.2 с. Новый вариант L — J + покупателей ≥70%. "
+                "G выключен (⚡ без фильтра почти ничего не даёт), его история в 📊 осталась.")
     if cur == 4:
         storage.set_setting("schema", SCHEMA)
         storage.set_setting("schema_since", now)
         reset_cache()
-        on = [v for v in get("variants") if v != "S"]
-        set("variants", on + ["S"])
+        on = [v for v in get("variants") if v not in ("G", "L", "S")]
+        set("variants", [v for v in VARIANT_KEYS if v in on + ["L", "S"]])
+        if storage.get_setting("rt:live_variant") in (None, "I", "H", "C"):
+            set("live_variant", "J")
         return ("🧪 Обновление v6: реальные заявки снимаются быстрее (сверка исполнения больше не мешает снятию, "
                 "рывок во время постановки снимает заявку сразу после неё), бот меряет задержки биржи. Новый "
                 "вариант S — тень реала: правило реального варианта, его лимиты ($8 на окно) и настоящие "
                 "задержки биржи. Сравниваем S с R: если они совпадут — тест стал честным. Выигрыши реала "
-                "бот больше не пытается забрать сам — забирай на сайте (Claim).")
+                "бот больше не пытается забрать сам — забирай на сайте (Claim). Реал и S повторяют J (лидер ночи), "
+                "реал реагирует на стакан мгновенно; новый вариант L — J + покупателей ≥70%; G выключен.")
     if cur in (2, 3):
         storage.set_setting("schema", SCHEMA)
         storage.set_setting("schema_since", now)
         reset_cache()
-        set("variants", ["A", "G", "I", "J", "K", "S"])   # явно — даже если в Coolify задан старый MAKER_VARIANTS
-        if storage.get_setting("rt:live_variant") in (None, "H", "C"):    # реал не перенастраивали — на лидера I
-            set("live_variant", "I")
+        set("variants", ["A", "I", "J", "K", "L", "S"])   # явно — даже если в Coolify задан старый MAKER_VARIANTS
+        if storage.get_setting("rt:live_variant") in (None, "I", "H", "C"):    # реал не перенастраивали — на лидера J
+            set("live_variant", "J")
         return ("🧪 Обновление теста v5: I — лидер, он остаётся. Добавлены J (как I, но ⚡ в 3 раза чувствительнее: "
                 "почти все оставшиеся плохие покупки — сразу после хода Binance против нас на 0.05–0.15 ATR) и K "
                 "(как I, но ставим, только когда покупателей на лучшей цене ≥70%). F и H выключены (фавориты от 0.60 — "
