@@ -11,7 +11,9 @@
   orders.csv   — заявки, снятые 🛡 защитой (обычные постановки и перестановки — счётчиками в windows.csv);
   guard.csv    — срабатывания 🛡 защиты;
   live.csv     — 💰 журнал реальных заявок: поставил / снял / исполнилась / отказ биржи / ошибка / вкл-выкл;
-  redeem.csv   — погашение выигрыша по окнам.
+  redeem.csv   — погашение выигрыша по окнам;
+  race.csv     — 🏁 гонка потоков: на каждом рывке BTC — через сколько мс после первого его принёс каждый поток
+                 (спот и фьючерсы Binance — сделки и лучшая цена, Coinbase, стакан Polymarket).
 Раз в сутки (REPORT_HOUR:05 по REPORT_TZ) — сообщение с итогом прошедших суток.
 """
 from __future__ import annotations
@@ -67,6 +69,7 @@ def build_files(now: float | None = None) -> list[str]:
         _write(z, "guard.csv", c.execute("SELECT * FROM mk_guard ORDER BY id"))
         _write(z, "live.csv", c.execute("SELECT * FROM mk_live ORDER BY id"))
         _write(z, "redeem.csv", c.execute("SELECT * FROM mk_redeem ORDER BY ts"))
+        _write(z, "race.csv", c.execute("SELECT * FROM mk_race ORDER BY id"))
     return [path]
 
 

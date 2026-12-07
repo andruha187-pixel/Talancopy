@@ -17,8 +17,8 @@ import asyncio
 import logging
 import time
 
-from src import (atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, reporting, runtime_state, speed,
-                 storage, telegram_ui)
+from src import (atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, race, reporting, runtime_state,
+                 speed, storage, telegram_ui)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("polymarket-maker-bot")
@@ -43,9 +43,11 @@ async def main():
         book_stream.add_listener(speed.on_pm_book)          # 📶 замер скорости потоков
         book_stream.add_trade_listener(speed.on_pm_trade)
         binance_ws.add_listener(speed.on_binance)
+        binance_ws.add_listener(race.on_spot)                # 🏁 гонка потоков: кто раньше приносит рывок
+        book_stream.add_listener(race.on_pm_book)
         jobs = [book_stream.run_forever(), chainlink_feed.run_forever(), atr_feed.run_forever(),
                 binance_ws.run_forever(), maker.run_forever(), live.run_forever(),
-                reporting.daily_loop(telegram_ui.notify), speed.loop_probe()]
+                reporting.daily_loop(telegram_ui.notify), speed.loop_probe(), race.run_forever()]
         tasks = [asyncio.create_task(j) for j in jobs]
         try:
             await asyncio.gather(*tasks)
