@@ -15,7 +15,9 @@
   live.csv     — 💰 журнал реальных заявок: поставил / снял / исполнилась / отказ биржи / ошибка / вкл-выкл;
   redeem.csv   — погашение выигрыша по окнам;
   race.csv     — 🏁 гонка потоков: на каждом рывке BTC — через сколько мс после первого его принёс каждый поток
-                 (спот и фьючерсы Binance — сделки и лучшая цена, Coinbase, стакан Polymarket).
+                 (спот и фьючерсы Binance — сделки и лучшая цена, Coinbase, стакан Polymarket);
+  speed.csv    — ⏱ где наша секунда (v7.1): опоздание бота, стакана Polymarket, сделок Binance и части пробных
+                 заявок / выстрелов — на рывке и спокойно (замеров, 10%, медиана, 90%, максимум, мс).
 Раз в сутки (REPORT_HOUR:05 по REPORT_TZ) — сообщение с итогом прошедших суток.
 """
 from __future__ import annotations
@@ -29,7 +31,7 @@ import zipfile
 from datetime import datetime
 
 from config import settings
-from src import stats, storage
+from src import speed, stats, storage
 
 log = logging.getLogger("reporting")
 
@@ -74,6 +76,13 @@ def build_files(now: float | None = None) -> list[str]:
         _write(z, "live.csv", c.execute("SELECT * FROM mk_live ORDER BY id"))
         _write(z, "redeem.csv", c.execute("SELECT * FROM mk_redeem ORDER BY ts"))
         _write(z, "race.csv", c.execute("SELECT * FROM mk_race ORDER BY id"))
+        with z.open("speed.csv", "w") as raw:
+            w = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+            cw = csv.writer(w)
+            cw.writerow(["what", "when", "n", "p10_ms", "p50_ms", "p90_ms", "max_ms"])
+            cw.writerows(speed.table())
+            w.flush()
+            w.detach()
     return [path]
 
 

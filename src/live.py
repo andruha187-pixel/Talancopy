@@ -1,6 +1,11 @@
 """
 💰 Реальные заявки мейкера. По умолчанию ВЫКЛЮЧЕНО — включается кнопкой 💰 в Telegram.
 
+🧪 v7.1: пробные заявки (кнопка в 📶) — FAK-покупка по 0.01, которая не исполняется: делим время заявки на
+«ждали, пока бот освободится», «подпись» и «сеть и биржа», на рывке и спокойно (speed.py → 📶 и speed.csv).
+Выстрелы реала делим так же; задержка промахов теперь тоже идёт в бумагу. Окно, итог которого официально
+оказался другим, — сообщение «Исправление итога» (maker.correction_hooks).
+
 Повторяет решения ОДНОГО варианта теста (live_variant: C, E, F или A) на выбранных рынках
 (live_markets, например btc:5m), но настоящими лимитными заявками «только мейкер» (post-only):
 заявку, которая пересекла бы стакан, биржа отклоняет — по рынку бот не покупает никогда.
@@ -40,6 +45,7 @@ import statistics
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 
 from config import settings
 from src import book_stream, maker, market_discovery, pm_client, runtime_state as rt, speed, stats, storage
@@ -103,6 +109,7 @@ _seen_trades: dict = {}                 # номер сделки -> когда 
 _orphans: list = []                     # [(когда, номер заявки, акций)]: исполнение пришло раньше ответа на постановку
 ORPHAN_SEC = 10.0
 SNIPE_RECHECK_SEC = 2.0                 # 🔫 выстрел отложен биржей — сверяем через столько
+SEND_TIMEOUT_SEC = 15.0                 # 🔫 / 🧪 подпись или отправка дольше — бросаем (сторона не «залипает»)
 stream = {"state": "", "since": 0.0, "events": 0, "fills": 0, "first": 0, "late": 0, "err": ""}
 shots = {"try": 0, "hit": 0, "miss": 0, "skip": 0, "err": 0}   # 🔫 выстрелы реала с запуска
 _warmed: set = set()                    # 🔫 окна, для которых SDK уже знает рынок (первый выстрел не ждёт)
@@ -141,6 +148,7 @@ def reset() -> None:
     stream.update(state="", since=0.0, events=0, fills=0, first=0, late=0, err="")
     shots.update(**{k: 0 for k in shots})
     _warmed.clear()
+    probe.update(last_jump=0.0, last_calm=0.0, busy=False, n=0, err=0, filled=0)
     _day.update(ts=0.0, start=0.0, pnl=0.0)
     for s in (_busy, _loaded, _cleaned, _notified, _polling, _placing):
         s.clear()
@@ -736,16 +744,48 @@ def _snipe_fill(w, side: str, oid: str, sh: float, usd: float, t0: float, t1: fl
         maker._markouts.append((t1 + dt, fid, w.key, side, price, dt))
 
 
+async def _send_fak(c, token: str, amount: str, max_price: str, t0: float) -> tuple:
+    """FAK-покупка с замером частей: (ответ или исключение, t1 — бот взялся, t2 — подписана, t3 — ответ биржи).
+    SDK без create_market_order / post_order (старый, тесты) — одним вызовом, подпись тогда входит в «биржу»."""
+    t1 = _now()
+    t2 = None
+    create, post = getattr(c, "create_market_order", None), getattr(c, "post_order", None)
+    try:
+        if create is not None and post is not None:
+            signed = await asyncio.wait_for(create(token_id=token, side="BUY", amount=amount, max_price=max_price,
+                                                   order_type="FAK"), SEND_TIMEOUT_SEC)
+            t2 = _now()
+            resp = await asyncio.wait_for(post(signed), SEND_TIMEOUT_SEC)
+        else:
+            t2 = t1
+            resp = await asyncio.wait_for(c.place_market_order(token_id=token, side="BUY", amount=amount,
+                                                               max_price=max_price, order_type="FAK"),
+                                          SEND_TIMEOUT_SEC)
+    except Exception as exc:  # noqa: BLE001
+        t3 = _now()
+        return exc, t1, (t3 if t2 is None else t2), t3
+    return resp, t1, t2, _now()
+
+
 async def _fire(w, side: str, token: str, limit: float, ask0: float, trig: float, amount: float, t0: float) -> None:
     """Настоящий выстрел: FAK — купить не дороже limit на amount $, что не исполнилось сразу — отменить."""
     key = (w.key, side)
     info = f"рывок {trig:.2f} ATR · было {ask0:.2f} · лимит {limit:.2f}"
     try:
         c = await pm_client.get_client()
-        resp = await c.place_market_order(token_id=token, side="BUY", amount=f"{amount:.2f}", max_price=_px(limit),
-                                          order_type="FAK")
-        t1 = _now()
-        _lat_add("taker", t1 - t0)
+        resp, t1, t2, t3 = await _send_fak(c, token, f"{amount:.2f}", _px(limit), t0)
+        _lat_add("taker", t3 - t0)                       # v7.1: и у промахов (раньше терялись — исключение)
+        speed.add_parts("shot", t1 - t0, t2 - t1, t3 - t2, True)        # выстрел — всегда на рывке
+        tm = f"⏱{t3 - t0:.2f} (ждали бота {(t1 - t0) * 1000:.0f} мс, подпись {(t2 - t1) * 1000:.0f}, биржа {(t3 - t2) * 1000:.0f})"
+        if isinstance(resp, Exception):
+            if "no orders found to match" in str(resp).lower() or "fak" in str(resp).lower():
+                shots["miss"] += 1
+                storage.live_event(t0, "snipe", w.slug, side, "", limit, 0.0,
+                                   f"мимо · {tm} · {info} · стало {_ask_now(token)}")
+            else:
+                shots["err"] += 1
+                _err("выстрел", resp)
+            return
         ok = pm_client.field(resp, "ok")
         status = str(pm_client.field(resp, "status", "") or "").lower()
         oid = str(pm_client.field(resp, "order_id", "") or "")
@@ -753,11 +793,11 @@ async def _fire(w, side: str, token: str, limit: float, ask0: float, trig: float
             usd = float(pm_client.field(resp, "making_amount", 0) or 0)
             sh = float(pm_client.field(resp, "taking_amount", 0) or 0)
             if sh > EPS and usd > EPS:
-                _snipe_fill(w, side, oid, sh, usd, t0, t1, trig, ask0, limit)
+                _snipe_fill(w, side, oid, sh, usd, t0, t3, trig, ask0, limit, note=tm)
                 return
         if ok is not False and status in ("delayed", "live") and oid:
             storage.live_event(t0, "snipe", w.slug, side, oid, limit, 0.0,
-                               f"биржа ответила «{status}» — сверю через 2 с · ⏱{t1 - t0:.2f} · {info}")
+                               f"биржа ответила «{status}» — сверю через 2 с · {tm} · {info}")
             _spawn(_snipe_check_later(w, side, oid, t0, trig, ask0, limit))
             return
         code = str(pm_client.field(resp, "code", "") or "")
@@ -770,19 +810,14 @@ async def _fire(w, side: str, token: str, limit: float, ask0: float, trig: float
         if ok is not False or code in ("fak_not_filled", "fok_not_filled", "unmatched") or "no orders found" in msg.lower():
             shots["miss"] += 1
             storage.live_event(t0, "snipe", w.slug, side, oid, limit, 0.0,
-                               f"мимо · ⏱{t1 - t0:.2f} · {info} · стало {_ask_now(token)}")
+                               f"мимо · {tm} · {info} · стало {_ask_now(token)}")
             return
         shots["err"] += 1
         storage.live_event(t0, "reject", w.slug, side, oid, limit, 0.0, f"{code}: {msg}")
         _err("отказ биржи на выстрел", f"{code}: {msg}")
     except Exception as exc:  # noqa: BLE001
-        if "no orders found to match" in str(exc).lower():
-            shots["miss"] += 1
-            storage.live_event(t0, "snipe", w.slug, side, "", limit, 0.0,
-                               f"мимо · ⏱{_now() - t0:.2f} · {info} · стало {_ask_now(token)}")
-        else:
-            shots["err"] += 1
-            _err("выстрел", exc)
+        shots["err"] += 1
+        _err("выстрел", exc)
     finally:
         _busy.discard(key)
 
@@ -835,6 +870,117 @@ async def _sniper_step(now: float) -> None:
             _warmed.add(w.key)
             _spawn(_prewarm(w))
     await check_day_loss(now)
+
+
+# ------------------------------------------------------- 🧪 пробные заявки ----
+# v7.1: где наша секунда? FAK-покупка по 0.01 — дешевле любой продажи (стреляем только в токен, где продажа ≥ 0.05),
+# поэтому не исполняется, а биржа её не держит (удержание — только у тех, что сразу исполнятся). Делим время на
+# «ждали, пока бот освободится» (решение → начало работы), «подготовка и подпись» и «сеть и биржа». На рывке и
+# спокойно. Денег не тратит; включается в 📶.
+PROBE_PRICE = "0.01"
+probe = {"last_jump": 0.0, "last_calm": 0.0, "busy": False, "n": 0, "err": 0, "filled": 0}
+
+
+def _probe_target(asset: str, now: float, prefer: str | None = None):
+    """Окно рынка реала (сейчас идущее) и токен, где пробная покупка по 0.01 точно не исполнится."""
+    for w in maker._wins.values():
+        if w.asset != asset or (w.asset, w.tf) not in markets() or now < w.start or w.end - now < 30:
+            continue
+        for side in ([prefer] if prefer else []) + [s for s in maker.SIDES if s != prefer]:
+            ask = book_stream.top_of_book(w.tokens[side])[2]
+            if ask is not None and ask >= 0.05:
+                return w, side, w.tokens[side]
+    return None
+
+
+def on_jump(asset: str, chg: float, now: float) -> None:
+    """Начало рывка Binance (maker.jump_hooks): пробная заявка в сторону, куда стрелял бы снайпер."""
+    if not rt.get("probe_on") or probe["busy"] or now - probe["last_jump"] < float(settings.PROBE_JUMP_COOL_SEC):
+        return
+    tgt = _probe_target(asset, now, "Up" if chg > 0 else "Down")
+    if tgt is None:
+        return
+    probe["last_jump"] = now
+    probe["busy"] = True
+    coro = _probe_run(*tgt, "j", now)
+    try:
+        _spawn(coro)
+    except RuntimeError:
+        coro.close()
+        probe["busy"] = False
+
+
+async def _probe_run(w, side: str, token: str, mode: str, t0: float) -> None:
+    try:
+        c = await pm_client.get_client()
+        resp, t1, t2, t3 = await _send_fak(c, token, "1", PROBE_PRICE, t0)
+        speed.add_parts("probe", t1 - t0, t2 - t1, t3 - t2, mode == "j")
+        probe["n"] += 1
+        got = 0.0
+        if isinstance(resp, Exception):
+            res = str(resp)[:70]
+        else:
+            res = str(pm_client.field(resp, "status", "") or pm_client.field(resp, "code", "") or "?")
+            if str(pm_client.field(resp, "status", "") or "").lower() == "matched":
+                got = float(pm_client.field(resp, "taking_amount", 0) or 0)
+        if got > EPS:                                     # не должно быть: продажа была ≥ 0.05
+            probe["filled"] += 1
+            _err("пробная заявка исполнилась", f"{got:g} акций по ≤ 0.01")
+        storage.live_event(t0, "probe", w.slug, side, "", float(PROBE_PRICE), got,
+                           f"{'рывок' if mode == 'j' else 'спокойно'} · ждали бота {(t1 - t0) * 1000:.0f} мс · "
+                           f"подпись {(t2 - t1) * 1000:.0f} мс · сеть и биржа {(t3 - t2) * 1000:.0f} мс · "
+                           f"ответ: {res}")
+    except Exception as exc:  # noqa: BLE001
+        probe["err"] += 1
+        log.warning("🧪 пробная заявка: %s", exc)
+    finally:
+        probe["busy"] = False
+
+
+async def probe_calm(now: float) -> None:
+    """Спокойная пробная заявка раз в PROBE_CALM_SEC (не во время рывка) — для сравнения."""
+    if (not rt.get("probe_on") or probe["busy"] or speed.in_jump(now)
+            or now - probe["last_calm"] < float(settings.PROBE_CALM_SEC)):
+        return
+    for asset in {a for a, _t in markets()}:
+        tgt = _probe_target(asset, now)
+        if tgt is None:
+            continue
+        w = tgt[0]
+        if w.key not in _warmed:                        # рынок SDK уже знает — подпись без лишнего запроса
+            _warmed.add(w.key)
+            _spawn(_prewarm(w))
+            return
+        probe["last_calm"] = now
+        probe["busy"] = True
+        _spawn(_probe_run(*tgt, "c", now))             # в фоне — цикл реала не ждёт
+        return
+
+
+def probe_text() -> str:
+    if not rt.get("probe_on"):
+        return "🧪 Пробные заявки (замер задержек): выключены"
+    return (f"🧪 Пробные заявки: включены — сделано {probe['n']}"
+            + (f", ошибок {probe['err']}" if probe["err"] else "")
+            + (f", ⚠️ исполнилось {probe['filled']}" if probe["filled"] else ""))
+
+
+# ------------------------------------------------- исправление итога окна ----
+
+def on_correction(row: dict, official: str, old: dict, new: dict) -> None:
+    """Официальный исход не совпал с быстрым итогом бота — если в окне были реальные покупки, сообщить."""
+    if LIVE_VARIANT_KEY not in new:
+        return
+    when = datetime.fromtimestamp(int(row["start_ts"]), stats.tz()).strftime("%H:%M")
+    end = datetime.fromtimestamp(int(row["start_ts"]) + maker.DUR.get(row["tf"], 300), stats.tz()).strftime("%H:%M")
+    msg = (f"⚠️ Исправление итога: {str(row['asset']).upper()} {row['tf']} {when}–{end} — официально {official} "
+           f"(бот сначала посчитал {row.get('outcome')}). Реал по окну: {old.get(LIVE_VARIANT_KEY, 0.0):+.2f}$ → "
+           f"{new[LIVE_VARIANT_KEY]:+.2f}$. За сутки: {day_pnl(_now(), fresh=True):+.2f}$")
+    coro = _say(msg)
+    try:
+        _spawn(coro)
+    except RuntimeError:
+        coro.close()
 
 
 def shots_text() -> str:
@@ -1168,6 +1314,10 @@ async def run_forever() -> None:
         maker.threat_hooks.append(on_threat)
     if on_snipe not in maker.snipe_hooks:
         maker.snipe_hooks.append(on_snipe)
+    if on_jump not in maker.jump_hooks:
+        maker.jump_hooks.append(on_jump)
+    if on_correction not in maker.correction_hooks:
+        maker.correction_hooks.append(on_correction)
     book_stream.add_listener(on_book)
     load_latency()
     global _stream_task
@@ -1176,6 +1326,7 @@ async def run_forever() -> None:
     while True:
         now = _now()
         try:
+            await probe_calm(now)
             await step(now)
             if now - state["last_slow"] >= 20:
                 state["last_slow"] = now

@@ -427,8 +427,17 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
     if cmd != "in":
         _await["kind"] = None
     if cmd == "sta":
-        return stats.stats_text(), _menu((Btn("🔄 Обновить", callback_data="sta"), BACK))
+        # v7.1: считаем в отдельном потоке — иначе на секунды замирает весь бот (и реал, и замеры)
+        txt = await asyncio.get_running_loop().run_in_executor(None, stats.stats_text)
+        return txt, _menu((Btn("🔄 Обновить", callback_data="sta"), BACK))
     if cmd == "sp":
+        head = ""
+        if len(parts) > 1 and parts[1] == "probe":
+            rt.set("probe_on", not rt.get("probe_on"))
+            head = ("🧪 Пробные заявки включены: на рывках (не чаще раза в 10 с) и раз в 30 с спокойно бот отправляет "
+                    "покупку по 0.01 — она не исполняется, денег не тратит — и меряет, где теряется время. Нужен ключ "
+                    "кошелька (как для реала), реал включать не надо." if rt.get("probe_on")
+                    else "🧪 Пробные заявки выключены.") + "\n\n"
         res, g = await asyncio.gather(speed.ping_clob(), speed.geo(), return_exceptions=True)
         if isinstance(res, Exception):
             log.warning("Замер скорости: %s", res)
@@ -437,9 +446,10 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
             log.warning("Страна сервера: %s", g)
             g = None
         lt = "\n".join(x for x in (live.latency_text(), live.stream_text()) if x)
-        rc = "\n\n".join(x for x in (race.text(), maker.snipe_text(), maker.hold_text()) if x)
-        return (speed.text(res, lt, geo_info=g, geo_tried=True) + (f"\n\n{rc}" if rc else ""),
-                _menu((Btn("🔄 Замерить ещё", callback_data="sp"), BACK)))
+        rc = "\n\n".join(x for x in (live.probe_text(), race.text(), maker.snipe_text(), maker.hold_text()) if x)
+        pb = "🧪 Пробные заявки: выключить" if rt.get("probe_on") else "🧪 Пробные заявки: включить"
+        return (head + speed.text(res, lt, geo_info=g, geo_tried=True) + (f"\n\n{rc}" if rc else ""),
+                _menu((Btn(pb, callback_data="sp:probe"),), (Btn("🔄 Замерить ещё", callback_data="sp"), BACK)))
     if cmd == "fx":
         try:
             n = await reporting.send_files(send_document)

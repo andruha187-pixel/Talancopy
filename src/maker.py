@@ -52,7 +52,7 @@ import time
 from dataclasses import dataclass, field
 
 from config import settings
-from src import atr_feed, binance_ws, book_stream, chainlink_feed, market_discovery, runtime_state as rt, storage
+from src import atr_feed, binance_ws, book_stream, chainlink_feed, market_discovery, runtime_state as rt, speed, storage
 
 log = logging.getLogger("maker")
 
@@ -214,6 +214,10 @@ SNIPE_MIN_SHARES = 1.0          # досталось меньше — счита
 _tasks: set = set()
 threat_hooks: list = []         # fn(окно, сторона, время, варианты) — ⚡ рывок Binance против стороны (реал)
 snipe_hooks: list = []          # fn(окно, вариант, сторона, токен, лимит, цена продажи, рывок, время) — 🔫 выстрел
+correction_hooks: list = []     # fn(строка окна, официальный исход, итоги было {вариант: $}, стало) — исправление
+jump_hooks: list = []           # fn(монета, ход $, время) — начало рывка Binance (≥ 0.15 ATR за 1 с)
+# v7.1: итог окна — по средним Chainlink (правило Polymarket с 07.08.2026): конец окна против конца прошлого
+TWAP_SEC = {"5m": 30.0, "15m": 60.0}
 # Задержки биржи для тени реала S (от решения до ответа биржи): по умолчанию из настроек, потом — намеренные реалом
 shadow_lat = {"place": float(settings.SHADOW_PLACE_LAT), "cancel": float(settings.SHADOW_CANCEL_LAT)}
 # последние задержки реала (очередь из live): тень S берёт случайную из них — с настоящим разбросом и хвостами
@@ -761,7 +765,9 @@ def snipe_check(asset: str, chg: float, atr: float, now: float, on: list[str]) -
         return
     side = "Up" if chg > 0 else "Down"
     markets = enabled_markets()
-    lo, hi = float(rt.get("min_price")), float(rt.get("max_price"))
+    # v7.1: дешевле SNIPE_MIN_PRICE не стреляем — на бумаге такие покупки теряли 44–67%, а с минимумом $1
+    # выстрел по 0.10 — это 10 акций
+    lo, hi = max(float(rt.get("min_price")), float(settings.SNIPE_MIN_PRICE)), float(rt.get("max_price"))
     for w in list(_wins.values()):
         if w.asset != asset or (w.asset, w.tf) not in markets or now < w.start or t_left(w, now) < SNIPE_MIN_LEFT:
             continue
@@ -903,6 +909,12 @@ def on_binance(asset: str, price: float, ts: float) -> None:
     atr = atr_feed.get(asset, now)
     if not atr:
         return
+    if abs(chg) >= speed.JUMP_K * atr and speed.mark_jump(now):     # 📶 замеры «на рывке» / «спокойно»
+        for h in jump_hooks:                    # начало рывка — 🧪 пробная заявка (live)
+            try:
+                h(asset, chg, now)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("рывок: %s", exc)
     if shooters:
         snipe_check(asset, chg, atr, now, shooters)
     if base <= 0:
@@ -950,7 +962,7 @@ def record_path(w: Win, now: float) -> None:
     w.path.append([round(t_left(w, now), 1), ub, ua, db, da, ubs, uas, _num(cl, 6), _num(bn, 6),
                    _num(atr_feed.get(w.asset, now), 6), ou.price if ou else None, od.price if od else None])
     if w.strike is None and now >= w.start + 1:
-        w.strike = chainlink_feed.strike_for(w.slug, w.asset, w.start)
+        w.strike = chainlink_feed.strike_for(w.slug, w.asset, w.start, TWAP_SEC.get(w.tf, 0.0), now)
 
 
 # --------------------------------------------------------------------- итог ----
@@ -1016,7 +1028,7 @@ def finish_windows(now: float) -> None:
         if not w.done and now >= w.end + UNSUB_AFTER_END_SEC:
             w.done = True
             if w.strike is None:
-                w.strike = chainlink_feed.strike_for(w.slug, w.asset, w.start)
+                w.strike = chainlink_feed.strike_for(w.slug, w.asset, w.start, TWAP_SEC.get(w.tf, 0.0), now)
             _flush_window(w)
             book_stream.unsubscribe(list(w.tokens.values()))
             for t in w.tokens.values():
@@ -1030,8 +1042,12 @@ async def settle_due(now: float) -> None:
         asset, tf, start, end = row["asset"], row["tf"], row["start_ts"], row["end_ts"]
         if (asset, tf, start) in _wins and not _wins[(asset, tf, start)].done and now < end + UNSUB_AFTER_END_SEC:
             continue                                  # путь ещё пишется
-        strike = row["strike"] or chainlink_feed.strike_for(row["slug"] or slug_of(asset, tf, start), asset, start)
-        cl_end = chainlink_feed.price_after(asset, end)
+        tw = TWAP_SEC.get(tf, 0.0)
+        strike = row["strike"] or chainlink_feed.strike_for(row["slug"] or slug_of(asset, tf, start), asset, start,
+                                                            tw, now)
+        cl_end = chainlink_feed.twap(asset, end - tw, end) if tw else None
+        if cl_end is None and now >= end + 30:              # среднего нет (дыра в данных) — по снимку
+            cl_end = chainlink_feed.price_after(asset, end)
         if strike and cl_end:
             if row["strike"] is None:
                 storage.window_upsert(asset, tf, start, strike=strike)
@@ -1061,7 +1077,15 @@ async def confirm_due(now: float) -> None:
         official = "Up" if res.upper() == "UP" else "Down"
         if official != row["outcome"]:
             log.warning("Исход %s: по Chainlink %s, официально %s — пересчитываю", row["slug"], row["outcome"], official)
-            settle_window(row["asset"], row["tf"], row["start_ts"], official, row["cl_end"], "gamma")
+            old: dict = {}
+            for f in storage.fills_for_window(row["asset"], row["tf"], row["start_ts"]):
+                old[f["variant"] or "A"] = old.get(f["variant"] or "A", 0.0) + (f["pnl"] or 0.0)
+            new = settle_window(row["asset"], row["tf"], row["start_ts"], official, row["cl_end"], "gamma")
+            for h in correction_hooks:                  # 💰 реал: сообщить, что итог окна поменялся
+                try:
+                    h(dict(row), official, old, new)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("исправление итога: %s", exc)
         else:
             storage.window_upsert(row["asset"], row["tf"], row["start_ts"], gamma_outcome=official)
         await asyncio.sleep(0.2)
