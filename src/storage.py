@@ -60,7 +60,15 @@ CREATE INDEX IF NOT EXISTS idx_mkl_ts ON mk_live(ts);
 CREATE TABLE IF NOT EXISTS mk_redeem (
     slug TEXT PRIMARY KEY, condition_id TEXT, status TEXT, tries INTEGER DEFAULT 0, ts REAL, note TEXT
 );
+CREATE TABLE IF NOT EXISTS mk_race (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL, tier TEXT, dir INTEGER, first TEXT,
+    spot REAL, spot_bt REAL, fut REAL, fut_bt REAL, cb REAL, pm REAL, dur REAL
+);
+CREATE INDEX IF NOT EXISTS idx_mkr_ts ON mk_race(ts);
 """
+
+RACE_FEEDS = ("spot", "spot_bt", "fut", "fut_bt", "cb", "pm")
 
 WINDOW_FIELDS = ("end_ts", "slug", "strike", "cl_end", "outcome", "gamma_outcome", "quotes", "moves", "guards",
                  "fills", "by_var", "settled_ts", "path", "fast_guards")
@@ -228,6 +236,13 @@ def live_event(ts: float, kind: str, slug: str = "", side: str = "", order_id: s
                    (ts, kind, slug, side, order_id, price, size, note[:500]))
 
 
+def race_episode(ts: float, tier: str, sign: int, first: str, at_ms: dict, dur: float) -> None:
+    """🏁 Эпизод гонки потоков: через сколько мс от первого сработал каждый поток (NULL — не сработал)."""
+    conn().execute(f"INSERT INTO mk_race(ts, tier, dir, first, {', '.join(RACE_FEEDS)}, dur) "
+                   f"VALUES(?,?,?,?,{','.join('?' * len(RACE_FEEDS))},?)",
+                   (ts, tier, int(sign), first, *[at_ms.get(f) for f in RACE_FEEDS], dur))
+
+
 def redeem_get(slug: str) -> dict | None:
     row = conn().execute("SELECT * FROM mk_redeem WHERE slug=?", (slug,)).fetchone()
     return dict(row) if row else None
@@ -242,7 +257,7 @@ def redeem_set(slug: str, condition_id: str | None, status: str, note: str = "",
 
 def table_rows(table: str, since_ts: float = 0.0) -> tuple[list[str], list[tuple]]:
     """Для выгрузки: колонки и строки таблицы (по времени ts / start_ts не раньше since_ts)."""
-    if table not in ("mk_windows", "mk_fills", "mk_orders", "mk_guard", "mk_live", "mk_redeem"):
+    if table not in ("mk_windows", "mk_fills", "mk_orders", "mk_guard", "mk_live", "mk_redeem", "mk_race"):
         raise ValueError(table)
     col = "start_ts" if table == "mk_windows" else "ts"
     cur = conn().execute(f"SELECT * FROM {table} WHERE {col}>=? ORDER BY id", (since_ts,))
@@ -256,4 +271,5 @@ def prune(keep_days: int, now: float | None = None) -> None:
     edge = now - keep_days * 86400
     c = conn()
     c.execute("DELETE FROM mk_orders WHERE ts<?", (edge,))
+    c.execute("DELETE FROM mk_race WHERE ts<?", (edge,))
     c.execute("UPDATE mk_windows SET path=NULL WHERE start_ts<? AND path IS NOT NULL", (int(edge),))

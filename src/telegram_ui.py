@@ -20,8 +20,8 @@ from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from config import ALL_COINS, settings
-from src import (atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, reporting, runtime_state as rt, speed,
-                 stats, storage)
+from src import (atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, race, reporting,
+                 runtime_state as rt, speed, stats, storage)
 
 log = logging.getLogger("telegram")
 
@@ -403,7 +403,8 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
             log.warning("Страна сервера: %s", g)
             g = None
         lt = "\n".join(x for x in (live.latency_text(), live.stream_text()) if x)
-        return (speed.text(res, lt, geo_info=g, geo_tried=True),
+        rc = race.text()
+        return (speed.text(res, lt, geo_info=g, geo_tried=True) + (f"\n\n{rc}" if rc else ""),
                 _menu((Btn("🔄 Замерить ещё", callback_data="sp"), BACK)))
     if cmd == "fx":
         try:
