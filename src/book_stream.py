@@ -200,13 +200,32 @@ def best_bid(asset: str) -> float | None:
     return max(b["bids"])
 
 
-def top_of_book(asset: str) -> tuple:
+def without(levels: dict, mine: dict | None) -> dict:
+    """Уровни стакана без наших заявок (mine: цена -> акций). Наш объём больше уровня — уровня нет."""
+    if not mine:
+        return levels
+    out = dict(levels)
+    for p, sz in mine.items():
+        for lp in list(out):
+            if abs(lp - p) < 1e-6:
+                rest = out[lp] - sz
+                if rest > 1e-6:
+                    out[lp] = rest
+                else:
+                    del out[lp]
+                break
+    return out
+
+
+def top_of_book(asset: str, minus_bids: dict | None = None, minus_asks: dict | None = None) -> tuple:
     """(лучший бид, объём на нём, лучший аск, объём на нём). None по отсутствующей стороне.
-    Один проход по стакану — для записи точки пути (симуляция мейкера хочет и бид, и объёмы)."""
+    Один проход по стакану — для записи точки пути (симуляция мейкера хочет и бид, и объёмы).
+    minus_bids / minus_asks — наши реальные заявки {цена: акций}: так реал смотрит на стакан без себя."""
     b = _books.get(asset)
     if not b:
         return (None, None, None, None)
-    bids, asks = b.get("bids") or {}, b.get("asks") or {}
+    bids = without(b.get("bids") or {}, minus_bids)
+    asks = without(b.get("asks") or {}, minus_asks)
     bid = max(bids) if bids else None
     ask = min(asks) if asks else None
     return (bid, bids.get(bid) if bid is not None else None,

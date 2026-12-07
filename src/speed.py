@@ -2,7 +2,7 @@
 📶 Скорость: где теряются миллисекунды.
 
   - запрос к бирже Polymarket (REST, через то же соединение, что и заявки): холодный (с рукопожатием)
-    и дальше — сколько идёт обычный запрос; для сравнения из Дублина рядом с биржей (Лондон) это 1–2 мс;
+    и дальше — сколько идёт обычный запрос; для сравнения рядом с биржей (Лондон, AWS eu-west-2) это 1–2 мс;
   - насколько поздно к нам приходит стакан/сделки Polymarket (их отметка времени → наше получение);
   - насколько поздно приходят сделки Binance (время сделки → наше получение);
   - задержка цикла самого бота (успевает ли процессор: шаг должен идти вовремя);
@@ -19,6 +19,17 @@ from collections import deque
 import httpx
 
 CLOB_URL = os.getenv("PM_CLOB_URL", "https://clob.polymarket.com").rstrip("/")
+GEO_URL = os.getenv("PM_GEO_URL", "https://polymarket.com/api/geoblock")
+
+# Ограничения Polymarket по стране IP (docs.polymarket.com → Geographic Restrictions и help.polymarket.com →
+# Geographic Restrictions; списки меняются):
+API_BLOCKED = {"IR", "SY", "CU", "KP"}                                       # совсем
+API_CLOSE_ONLY = {"AR", "AU", "BY", "BE", "BI", "BR", "CF", "CD", "ET", "FR", "DE", "IQ", "IT", "LB", "LY", "MM",
+                  "NZ", "NI", "PL", "RU", "SG", "SO", "SK", "SS", "SD", "TW", "TH", "GB", "US", "UM", "VE", "YE",
+                  "ZW"}                                                        # через API — только закрывать
+# В документации API у этих стран закрыт только сайт, но в справке Polymarket (ноябрь 2026) они — в списке полностью
+# закрытых, а правила там — по тому, где находишься. Реал отсюда не запускаем: аккаунт могут перевести в «только закрывать».
+SITE_ONLY = {"IE", "JP", "MT", "NL", "KR"}
 
 _pm_lag: deque = deque(maxlen=3000)      # мс: получили − отметка Polymarket
 _bn_lag: deque = deque(maxlen=3000)      # мс: получили − время сделки Binance
@@ -88,6 +99,42 @@ async def _ping(c, n: int) -> dict:
     return res
 
 
+async def geo(client=None) -> dict:
+    """Страна IP сервера глазами Polymarket (их же проверка)."""
+    if client is None:
+        async with httpx.AsyncClient(timeout=5.0) as c:
+            r = await c.get(GEO_URL)
+    else:
+        r = await client.get(GEO_URL)
+    r.raise_for_status()
+    return r.json()
+
+
+def restricted(g: dict | None) -> str:
+    """Почему реал с этого сервера включать нельзя ("" — можно). Ответ самой Polymarket (blocked) важнее списков."""
+    if not g:
+        return ""
+    cc = str(g.get("country") or "?").upper()
+    if cc in API_BLOCKED:
+        return "заблокирована полностью — торговать отсюда нельзя"
+    if cc in API_CLOSE_ONLY:
+        return "через API можно только закрывать позиции — новые заявки биржа не примет"
+    if cc in SITE_ONLY:
+        return "в справке Polymarket страна закрыта полностью — реал отсюда не запускаем"
+    if g.get("blocked") is True:
+        return "Polymarket отвечает, что с этого адреса ставить заявки нельзя"
+    return ""
+
+
+def geo_text(g: dict | None) -> str:
+    if not g:
+        return "Страна сервера для Polymarket: не получилось узнать"
+    cc = str(g.get("country") or "?").upper()
+    why = restricted(g)
+    st = f"⛔ {why}" if why else "✅ ограничений нет"
+    return f"Страна сервера для Polymarket: {cc} — {st}"
+
+
 def verdict(ms: float) -> str:
     if ms < 10:
         return "✅ рядом с биржей"
@@ -98,8 +145,10 @@ def verdict(ms: float) -> str:
     return "❌ очень далеко — рядом с биржей запрос идёт 1–2 мс"
 
 
-def text(ping: dict | None, live_lat: str = "") -> str:
+def text(ping: dict | None, live_lat: str = "", geo_info: dict | None = None, geo_tried: bool = False) -> str:
     lines = ["📶 Скорость бота"]
+    if geo_info or geo_tried:
+        lines.append(geo_text(geo_info))
     if ping:
         lines.append(f"Запрос к бирже Polymarket: обычный {ping['median']:.0f} мс (от {ping['min']:.0f} до "
                      f"{ping['max']:.0f}), первый с рукопожатием {ping['cold']:.0f} мс — {verdict(ping['median'])}")
@@ -110,7 +159,8 @@ def text(ping: dict | None, live_lat: str = "") -> str:
               f"Задержка цикла бота (процессор): {summary(_loop_lag)}"]
     if live_lat:
         lines.append("Реальные заявки, от решения до ответа биржи — " + live_lat.replace("⏱ биржа: ", ""))
-    lines += ["", "Сервера биржи — в Лондоне (AWS eu-west-2). Ближайшее место, откуда торговать можно, — Дублин "
-              "(Ирландия): там запрос идёт 1–2 мс. Лондон и Амстердам не подходят — оттуда Polymarket торговать "
-              "не даёт."]
+    lines += ["", "Сервера биржи — в Лондоне (AWS eu-west-2). Ближайшие к ним страны Polymarket закрыл: Великобритания, "
+              "Германия, Франция, Бельгия, Польша, Италия (через API — только закрывать позиции), Нидерланды и Ирландия "
+              "(в справке — полностью). Самый быстрый разрешённый путь — колокация в eu-west-2: Polymarket даёт её "
+              "тем, кто торгует своим счётом и прошёл KYC (форма в docs.polymarket.com → Geoblock)."]
     return "\n".join(lines)

@@ -18,6 +18,8 @@
     после снятия — обязательно (тоже в фоне: новая заявка при перестановке не ждёт сверки старой);
   - рывок или конец условий, пока заявка ещё ставится, — снимаем сразу, как только биржа вернёт её номер;
   - изменился стакан окна — условия проверяем сразу (не ждём шага цикла), кончились — снимаем;
+  - решаем по стакану БЕЗ своих заявок (v6.5): своя покупка, зеркальная продажа другой стороны, постановка
+    в полёте, только что снятая — иначе реал реагирует сам на себя;
   - задержки биржи (постановка, снятие) меряем и показываем; тень реала S в тесте живёт с ними же;
   - выигрыш забирается вручную на сайте (Claim); автопогашение — LIVE_REDEEM=true (нужен Relayer API key).
 Исполнения пишутся в базу как вариант «R» и видны в 📊 рядом с тестом того же варианта —
@@ -33,7 +35,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from config import settings
-from src import book_stream, maker, market_discovery, pm_client, runtime_state as rt, stats, storage
+from src import book_stream, maker, market_discovery, pm_client, runtime_state as rt, speed, stats, storage
 
 log = logging.getLogger("live")
 
@@ -74,7 +76,14 @@ _placing: set = set()                   # постановка в полёте
 _cancel_asap: dict = {}                 # ключ -> причина: снять, как только постановка вернёт номер
 _nf: dict = {}                          # номер заявки -> сколько раз подряд биржа её «не знает»
 _tok: dict = {}                         # токен -> ключ окна (для мгновенной реакции на стакан)
+_inflight: dict = {}                    # ключ -> (цена, акций): постановка в полёте (в стакане она может быть раньше ответа)
+_ghosts: list = []                      # [(до, ключ, цена, акций)]: только что снятые — стакан узнаёт о снятии не сразу
+GHOST_SEC = 0.5
+_unsettled: dict = {}                   # ключ -> (номер, когда сняли): исполнение снятой ещё не сверено —
+UNSETTLED_MAX_SEC = 2.0                 # новую на этой стороне не ставим (иначе пропустим паузу после исполнения)
 _lat = {k: deque(maxlen=200) for k in ("place", "cancel", "check")}
+_life: deque = deque(maxlen=200)        # сколько заявка простояла в стакане до решения снять
+_placed_ts: deque = deque(maxlen=1000)  # когда ставили (сколько постановок за 10 минут)
 state = {"hb_id": "", "hb_last": 0.0, "hb_busy": False, "errors": 0, "last_error": "", "last_slow": 0.0,
          "balance": None, "balance_ts": 0.0}
 _notify = None
@@ -99,12 +108,13 @@ def _now() -> float:
 
 def reset() -> None:
     """Для тестов."""
-    for d in (_orders, _pos, _last_fill, _backoff, _cancel_asap, _nf, _tok):
+    for d in (_orders, _pos, _last_fill, _backoff, _cancel_asap, _nf, _tok, _inflight, _unsettled):
         d.clear()
+    _ghosts.clear()
     _day.update(ts=0.0, start=0.0, pnl=0.0)
     for s in (_busy, _loaded, _cleaned, _notified, _polling, _placing):
         s.clear()
-    for q in _lat.values():
+    for q in (*_lat.values(), _life, _placed_ts):
         q.clear()
     state.update(hb_id="", hb_last=0.0, hb_busy=False, errors=0, last_error="", last_slow=0.0, balance=None,
                  balance_ts=0.0)
@@ -146,11 +156,14 @@ def _would_cross(exc_or_text) -> bool:
 
 
 def _lat_add(kind: str, sec: float) -> None:
-    """Задержка биржи (от решения до ответа). Медианы — в тень реала S и в базу (переживают перезапуск)."""
+    """Задержка биржи (от решения до ответа). Сами замеры — в тень реала S (берёт случайный), медианы — в
+    базу (переживают перезапуск)."""
     if sec < 0 or sec > 30:
         return
     q = _lat[kind]
     q.append(sec)
+    if kind in ("place", "cancel"):
+        maker.shadow_samples[kind] = q              # тень берёт случайную из последних (с разбросом)
     if kind in ("place", "cancel") and len(q) >= 5:
         med = statistics.median(q)
         maker.shadow_lat[kind] = med
@@ -194,15 +207,29 @@ def _win_cost(wkey) -> float:
     return sum(_pos.get((wkey, s), [0.0, 0.0])[1] for s in maker.SIDES)
 
 
-def _own_bid(w, side: str) -> float:
-    """Сколько акций нашей реальной заявки стоит на лучшей цене покупки (для доли покупателей)."""
-    o = _orders.get((w.key, side))
-    if o is None:
-        return 0.0
-    bid = book_stream.top_of_book(w.tokens[side])[0]
-    if bid is None or abs(o.price - bid) > EPS:
-        return 0.0
-    return max(0.0, o.size - o.matched)
+def mine(w, now: float) -> dict:
+    """Наши заявки окна так, как их видит стакан: в своём токене — покупки, в токене другой стороны — продажи
+    по 1 − цена (стаканы Up и Down — зеркала). Плюс постановки в полёте и только что снятые: стакан узнаёт о
+    постановке и снятии не в ту же миллисекунду, что и мы. {сторона: ({покупки}, {продажи})}."""
+    bids = {s: {} for s in maker.SIDES}
+
+    def add(side: str, price: float, size: float) -> None:
+        if size > EPS:
+            p = round(price, 6)
+            bids[side][p] = bids[side].get(p, 0.0) + size
+    for side in maker.SIDES:
+        key = (w.key, side)
+        o = _orders.get(key)
+        if o is not None:
+            add(side, o.price, o.size - o.matched)
+        f = _inflight.get(key)
+        if f is not None:
+            add(side, f[0], f[1])
+    for until, key, price, size in _ghosts:
+        if until > now and key[0] == w.key:
+            add(key[1], price, size)
+    return {"Up": (bids["Up"], {round(1 - p, 6): q for p, q in bids["Down"].items()}),
+            "Down": (bids["Down"], {round(1 - p, 6): q for p, q in bids["Up"].items()})}
 
 
 def wanted(w, side: str, now: float, has_order: bool) -> tuple[float | None, float]:
@@ -216,7 +243,7 @@ def wanted(w, side: str, now: float, has_order: bool) -> tuple[float | None, flo
         return None, 0.0
     if not has_order and now - _last_fill.get(key, 0.0) < rt.cooldown(w.tf):
         return None, 0.0
-    price = maker.desired_price(w, side, now, variant(), own_bid=_own_bid(w, side))
+    price = maker.desired_price(w, side, now, variant(), mine=mine(w, now)[side])
     if price is None:
         return None, 0.0
     size = min(float(rt.get("live_size")), float(rt.get("live_max_shares")) - _pos.get(key, [0.0, 0.0])[0])
@@ -234,6 +261,7 @@ async def _place(w, side: str, price: float, size: float, t_dec: float | None = 
     key = (w.key, side)
     _busy.add(key)
     _placing.add(key)
+    _inflight[key] = (price, size)
     t0 = t_dec if t_dec is not None else _now()
     try:
         c = await pm_client.get_client()
@@ -244,8 +272,10 @@ async def _place(w, side: str, price: float, size: float, t_dec: float | None = 
         ok = pm_client.field(resp, "ok")
         if oid and ok is not False:
             _lat_add("place", t1 - t0)
+            _inflight.pop(key, None)
             _orders[key] = LOrder(key=key, slug=w.slug, token=w.tokens[side], side=side, price=price, size=size,
                                   oid=str(oid), placed=t1, checked=t1)
+            _placed_ts.append(t1)
             storage.live_event(t0, "place", w.slug, side, str(oid), price, size, f"⏱{t1 - t0:.2f}")
             state["errors"] = 0
             reason = _cancel_asap.pop(key, None)
@@ -273,6 +303,7 @@ async def _place(w, side: str, price: float, size: float, t_dec: float | None = 
             _err("заявка", exc)
     finally:
         _placing.discard(key)
+        _inflight.pop(key, None)
         _cancel_asap.pop(key, None)
         _busy.discard(key)
 
@@ -327,6 +358,10 @@ async def _cancel(key: tuple, reason: str, t_dec: float | None = None) -> bool:
                 return False
         t1 = _now()
         _lat_add("cancel", t1 - t0)
+        if t0 >= o.placed:
+            _life.append(t0 - o.placed)
+        _ghosts.append((t1 + GHOST_SEC, key, o.price, max(0.0, o.size - o.matched)))
+        _unsettled[key] = (o.oid, t1)
         if _orders.get(key) is o:
             _orders.pop(key, None)
         storage.live_event(t0, "cancel", o.slug, o.side, o.oid, o.price, max(0.0, o.size - o.matched),
@@ -345,12 +380,14 @@ async def _final_check(o: LOrder, tries: int = 0) -> None:
         status = await _refresh(o)
     except Exception as exc:  # noqa: BLE001
         if _not_found(exc):
+            _settled(o)
             return
         if tries < 5:
             _spawn(_final_check(o, tries + 1))
         else:
             _err("сверка после снятия", exc)
         return
+    _settled(o)                             # исполнение снятой сверено (пауза после исполнения уже идёт)
     if status and status not in DONE_STATUSES and o.matched < o.size - 1e-9:
         if tries < 5:
             try:
@@ -361,6 +398,12 @@ async def _final_check(o: LOrder, tries: int = 0) -> None:
             _spawn(_final_check(o, tries + 1))
         else:
             _err("снятие", f"заявка {o.oid} всё ещё {status}")
+
+
+def _settled(o: LOrder) -> None:
+    u = _unsettled.get(o.key)
+    if u is not None and u[0] == o.oid:
+        _unsettled.pop(o.key, None)
 
 
 async def _replace(w, side: str, price: float, t_dec: float | None = None) -> None:
@@ -395,10 +438,24 @@ async def disable(reason: str) -> None:
         await _say(f"💰 Реальные заявки ВЫКЛЮЧЕНЫ: {reason}. Включить снова — 💰 в /menu.")
 
 
+async def _geo() -> dict | None:
+    """Страна сервера глазами Polymarket (None — не получилось узнать)."""
+    try:
+        return await asyncio.wait_for(speed.geo(), timeout=6.0)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("💰 страна сервера: %s", exc)
+        return None
+
+
 async def enable() -> str:
     """Проверки перед включением; включает и возвращает текст-итог (или причину отказа)."""
     if not settings.POLY_PRIVATE_KEY:
         return "⚠️ Нет POLY_PRIVATE_KEY — реальные заявки невозможны."
+    g = await _geo()
+    why = speed.restricted(g)
+    if why:
+        return (f"⛔ Сервер бота — в {str(g.get('country') or '?').upper()}: {why}. Реал отсюда не включаю — "
+                f"перенеси бота на сервер в стране без ограничений Polymarket.")
     try:
         bal = await pm_client.get_usdc_balance()
     except Exception as exc:  # noqa: BLE001
@@ -409,7 +466,8 @@ async def enable() -> str:
     rt.set("live_on", True)
     _cleaned.clear()
     storage.live_event(_now(), "on", note=f"вариант {variant()}, рынки {','.join(rt.get('live_markets'))}")
-    return "✅ Реальные заявки включены" + (f" (на кошельке ${bal:.2f})" if bal is not None else "") + "."
+    return ("✅ Реальные заявки включены" + (f" (на кошельке ${bal:.2f})" if bal is not None else "") + "."
+            + ("" if g else " Страну сервера проверить не получилось — посмотри 📶."))
 
 
 # ------------------------------------------------------------- пульс биржи ----
@@ -604,6 +662,8 @@ async def step(now: float) -> None:
             await cancel_everything("реальные заявки выключены")
         return
     _spawn(heartbeat(now))
+    if _ghosts:
+        _ghosts[:] = [g for g in _ghosts if g[0] > now]
     requote = float(settings.LIVE_FAST_REQUOTE_SEC if maker.is_fast(variant()) else settings.LIVE_REQUOTE_SEC)
     for w in list(maker._wins.values()):
         if now < w.start or (w.asset, w.tf) not in markets():
@@ -621,10 +681,14 @@ async def step(now: float) -> None:
             if key in _busy or _backoff.get(key, 0.0) > now:
                 continue
             o = _orders.get(key)
+            u = _unsettled.get(key)
+            if o is None and u is not None and now - u[1] < UNSETTLED_MAX_SEC:
+                continue                            # снятая могла исполниться — ждём сверки (как пауза в тесте)
             price, size = wanted(w, side, now, has_order=o is not None)
             if o is None:
                 if price is not None:
                     _busy.add(key)
+                    _inflight[key] = (price, size)      # другая сторона этого же шага уже учитывает её
                     _spawn(_place(w, side, price, size, t_dec=now))
             elif price is None:
                 _busy.add(key)
@@ -675,12 +739,19 @@ def won_today(now: float) -> float:
     return storage.variant_won_shares_since(LIVE_VARIANT_KEY, stats.day_start(now))
 
 
-def latency_text() -> str:
+def latency_text(now: float | None = None) -> str:
+    """Задержки биржи и как долго заявка стоит в стакане. Медиана в сотые доли секунды — признак, что реал
+    дёргается (так было до v6.5, когда он видел в стакане сам себя: медиана 0.04 с)."""
+    now = _now() if now is None else now
     pl, ca = lat_median("place"), lat_median("cancel")
     if pl is None and ca is None:
         return ""
-    return ("⏱ биржа: заявка " + (f"{pl:.2f} с" if pl is not None else "—") + ", снятие "
-            + (f"{ca:.2f} с" if ca is not None else "—"))
+    s = ("⏱ биржа: заявка " + (f"{pl:.2f} с" if pl is not None else "—") + ", снятие "
+         + (f"{ca:.2f} с" if ca is not None else "—"))
+    if _life:
+        n10 = sum(1 for t in _placed_ts if now - t <= 600)
+        s += f"\n🕒 заявка стоит в стакане: медиана {statistics.median(_life):.1f} с; постановок за 10 мин: {n10}"
+    return s
 
 
 def status_line(now: float | None = None) -> str:
@@ -690,7 +761,7 @@ def status_line(now: float | None = None) -> str:
     live = ", ".join(f"{o.side} {o.price:.2f}×{o.size - o.matched:g}" for o in _orders.values()) or "сейчас нет"
     mk = ", ".join(f"{a.upper()} {t}" for a, t in sorted(markets()))
     won = won_today(now)
-    lt = latency_text()
+    lt = latency_text(now)
     return (f"💰 Реальные заявки: ✅ вариант {variant()} на {mk}, {rt.get('live_size'):g} акц.; "
             f"в стакане: {live}; за сутки {day_pnl(now, fresh=True):+.2f}$"
             + (f"; к получению на сайте (Claim) за сутки ${won:.2f}" if won > 0 else "")

@@ -11,6 +11,7 @@
 Управлять может только чат из TELEGRAM_CHAT_ID.
 """
 from __future__ import annotations
+import asyncio
 import logging
 import re
 import time
@@ -74,8 +75,10 @@ def rule_text() -> str:
         f"🛡 Защита: {guard}",
         f"⚡ Быстрая защита (I, J, K, L, G, H): {fast}",
         f"🪞 Тень реала S: правило {maker.live_variant()}, задержки биржи — заявка {maker.shadow_lat['place']:.2f} с, "
-        f"снятие {maker.shadow_lat['cancel']:.2f} с" + (" (намерены реалом)" if storage.get_setting('lat:cancel') else
-                                                         " (пока по умолчанию — намеряет реал)"),
+        f"снятие {maker.shadow_lat['cancel']:.2f} с (медианы)"
+        + (" — каждый раз берёт случайную из последних замеров реала, с медленными тоже"
+           if (maker.shadow_samples.get("cancel") or ()) and len(maker.shadow_samples["cancel"]) >= 20 else
+           (" (намерены реалом)" if storage.get_setting('lat:cancel') else " (пока по умолчанию — намеряет реал)")),
     ])
 
 
@@ -392,12 +395,15 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
     if cmd == "sta":
         return stats.stats_text(), _menu((Btn("🔄 Обновить", callback_data="sta"), BACK))
     if cmd == "sp":
-        try:
-            res = await speed.ping_clob()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Замер скорости: %s", exc)
+        res, g = await asyncio.gather(speed.ping_clob(), speed.geo(), return_exceptions=True)
+        if isinstance(res, Exception):
+            log.warning("Замер скорости: %s", res)
             res = None
-        return speed.text(res, live.latency_text()), _menu((Btn("🔄 Замерить ещё", callback_data="sp"), BACK))
+        if isinstance(g, Exception):
+            log.warning("Страна сервера: %s", g)
+            g = None
+        return (speed.text(res, live.latency_text(), geo_info=g, geo_tried=True),
+                _menu((Btn("🔄 Замерить ещё", callback_data="sp"), BACK)))
     if cmd == "fx":
         try:
             n = await reporting.send_files(send_document)

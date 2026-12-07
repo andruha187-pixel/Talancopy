@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import time
 from dataclasses import dataclass, field
 
@@ -180,6 +181,9 @@ _tasks: set = set()
 threat_hooks: list = []         # fn(окно, сторона, время, варианты) — ⚡ рывок Binance против стороны (реал)
 # Задержки биржи для тени реала S (от решения до ответа биржи): по умолчанию из настроек, потом — намеренные реалом
 shadow_lat = {"place": float(settings.SHADOW_PLACE_LAT), "cancel": float(settings.SHADOW_CANCEL_LAT)}
+# последние задержки реала (очередь из live): тень S берёт случайную из них — с настоящим разбросом и хвостами
+# (у реала 4% постановок и снятий дольше секунды), а не медиану
+shadow_samples: dict = {"place": None, "cancel": None}
 counters = {"trades": 0, "fills": 0, "since": time.time()}
 
 
@@ -193,6 +197,15 @@ def reset() -> None:
     _guard_until.clear(); _seen_trades.clear(); _markouts.clear()
     counters.update(trades=0, fills=0, since=_now())
     shadow_lat.update(place=float(settings.SHADOW_PLACE_LAT), cancel=float(settings.SHADOW_CANCEL_LAT))
+    shadow_samples.update(place=None, cancel=None)
+
+
+def shadow_delay(kind: str) -> float:
+    """Задержка тени S: случайная из последних замеров реала (≥ 20), иначе медиана (настройки или прошлый запуск)."""
+    q = shadow_samples.get(kind)
+    if q is not None and len(q) >= 20:
+        return float(q[random.randrange(len(q))])
+    return float(shadow_lat[kind])
 
 
 def window_start(tf: str, now: float) -> int:
@@ -305,13 +318,19 @@ def book_ok(token: str, now: float) -> bool:
     return max(b["bids"]) < min(b["asks"]) - EPS      # кривой стакан (покупка ≥ продажи) — не котируем
 
 
-def desired_price(w: Win, side: str, now: float, variant: str = "A", own_bid: float = 0.0) -> float | None:
+def desired_price(w: Win, side: str, now: float, variant: str = "A", mine: tuple | None = None) -> float | None:
     """Цена, по которой вариант хочет стоять на этой стороне, или None — не котировать.
-    own_bid — наша реальная заявка на лучшей цене (реал): в доле покупателей её не считаем."""
+    mine — наши реальные заявки в стакане этого токена: ({цена: акций} покупок, {цена: акций} продаж — это
+    зеркало наших заявок на другой стороне). Реал решает по стакану БЕЗ себя — так же, как тест (бумажных
+    заявок в стакане нет). До v6.5 реал видел себя: заявка, перебившая цену на тик, одна стоит на лучшей
+    покупке → «покупателей нет» → реал тут же снимал её и через полсекунды ставил снова."""
     token = w.tokens[side]
     if not book_ok(token, now):
         return None
-    bid, _bsz, ask, _asz = book_stream.top_of_book(token)
+    mb, ma = mine or (None, None)
+    bid, _bsz, ask, _asz = book_stream.top_of_book(token, mb, ma)
+    if bid is None or ask is None:
+        return None
     tick = book_stream.tick_size(token) or 0.01
     spec = globals()["spec"](variant)
     mid = (bid + ask) / 2
@@ -319,12 +338,21 @@ def desired_price(w: Win, side: str, now: float, variant: str = "A", own_bid: fl
         return None
     if spec.get("min_elapsed") and (now - w.start) < spec["min_elapsed"] * DUR[w.tf]:
         return None
-    if spec.get("imb") and imbalance(token, own_bid) < imb_min(variant) - EPS:
+    if spec.get("imb") and imbalance(token, mine) < imb_min(variant) - EPS:
         return None
     price = bid + spec["offset"] * tick
     if spec["improve"] and rt.get("improve") and ask - bid >= 2 * tick - EPS:
         price = bid + tick
     price = round(round(price / tick) * tick, 6)
+    if ma:
+        # своя заявка другой стороны в нашем стакане — продажа: купить по её цене — купить у себя (биржа отклонит
+        # «только мейкер»). Тест при спреде 2 тика ставит обе стороны на середину, реал — одну на середину,
+        # вторую на лучшую покупку.
+        own_ask = min(ma)
+        if price >= own_ask - EPS:
+            price = round(round((own_ask - tick) / tick) * tick, 6)
+            if price < bid - EPS:
+                return None
     if price >= ask - EPS:                      # только мейкер: не пересекаем продажу
         return None
     lo = max(rt.get("min_price"), spec.get("min_price") or 0.0)
@@ -333,11 +361,12 @@ def desired_price(w: Win, side: str, now: float, variant: str = "A", own_bid: fl
     return price
 
 
-def imbalance(token: str, own_bid: float = 0.0) -> float:
+def imbalance(token: str, mine: tuple | None = None) -> float:
     """Перекос очереди своей стороны: объём лучшей покупки / (покупки + продажи). Нет данных — 0.5.
-    own_bid — сколько из лучшей покупки наше (реальная заявка), его не считаем."""
-    _b, bsz, _a, asz = book_stream.top_of_book(token)
-    bsz = max(0.0, (bsz or 0.0) - own_bid)
+    mine — наши реальные заявки ({покупки}, {продажи}): их не считаем, смотрим на чужие очереди."""
+    mb, ma = mine or (None, None)
+    _b, bsz, _a, asz = book_stream.top_of_book(token, mb, ma)
+    bsz = bsz or 0.0
     tot = bsz + (asz or 0.0)
     return bsz / tot if tot > 0 else 0.5
 
@@ -386,7 +415,7 @@ def cancel(w: Win, key: tuple, note: str, now: float | None = None) -> None:
     _log_order(w, o, "cancel", note, now)
     w.orders[key] = None
     sh = is_shadow(o.variant)
-    lat = float(shadow_lat["cancel"] if sh else settings.MAKER_CANCEL_LATENCY_SEC)
+    lat = shadow_delay("cancel") if sh else float(settings.MAKER_CANCEL_LATENCY_SEC)
     now = _now() if now is None else now
     if (is_fast(o.variant) or sh) and lat > 0 and o.active_at <= now:
         o.cancel_at = now + lat
@@ -407,7 +436,7 @@ def cancel_all(asset: str | None = None, note: str = "") -> None:
 def place(w: Win, key: tuple, price: float, size: float, now: float, moved: bool) -> Order:
     v, side = key
     queue = book_stream.level_size(w.tokens[side], "bid", price)     # встаём в конец очереди на этой цене
-    lat = shadow_lat["place"] if is_shadow(v) else settings.MAKER_LATENCY_SEC
+    lat = shadow_delay("place") if is_shadow(v) else settings.MAKER_LATENCY_SEC
     o = Order(variant=v, side=side, price=price, size=size, queue=queue, placed=now, active_at=now + float(lat))
     w.orders[key] = o
     w.last_move[key] = now
