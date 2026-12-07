@@ -129,6 +129,16 @@ class Settings:
     ATR_PERIOD: int = _get_int("ATR_PERIOD", 7)
     ATR_REFRESH_SEC: float = _get_float("ATR_REFRESH_SEC", 10.0)
     BINANCE_BASE_URL: str = os.getenv("BINANCE_BASE_URL", "https://api.binance.com")
+    # 🏁 Гонка потоков (только замер): кто раньше приносит рывок BTC — фьючерсы Binance, лучшая цена, Coinbase,
+    # стакан Polymarket. RACE_K_BIG — большой рывок, доля ATR(1m) за 1 с; малый — порог ⚡ варианта реала.
+    RACE_ON: bool = os.getenv("RACE_ON", "true").lower() in ("1", "true", "yes", "on")
+    RACE_BOOKTICKER: bool = os.getenv("RACE_BOOKTICKER", "true").lower() in ("1", "true", "yes", "on")
+    RACE_K_BIG: float = float(os.getenv("RACE_K_BIG", "0.15"))
+    RACE_PM_SMALL: float = float(os.getenv("RACE_PM_SMALL", "0.015"))
+    RACE_PM_BIG: float = float(os.getenv("RACE_PM_BIG", "0.03"))
+    BINANCE_FUT_WS_URL: str = os.getenv("BINANCE_FUT_WS_URL", "wss://fstream.binance.com/stream")
+    COINBASE_WS_URL: str = os.getenv("COINBASE_WS_URL", "wss://ws-feed.exchange.coinbase.com")
+    COINBASE_ADV_WS_URL: str = os.getenv("COINBASE_ADV_WS_URL", "wss://advanced-trade-ws.coinbase.com")
     BINANCE_FUTURES_URL: str = os.getenv("BINANCE_FUTURES_URL", "https://fapi.binance.com")
 
     # --- Цена Chainlink (по ней Polymarket решает исход): страйк, текущая цена, исход окна ---
