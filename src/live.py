@@ -60,6 +60,12 @@ class LOrder:
     placed: float
     matched: float = 0.0
     checked: float = 0.0
+    t_dec: float = 0.0          # когда решили поставить
+    cancel_dec: float = 0.0     # когда решили снять (0 — не снимали)
+    cancel_why: str = ""
+    stream_seen: float = 0.0    # сколько исполнения показал поток биржи
+    ex_live: float = 0.0        # когда поток сообщил: заявка встала на бирже
+    ex_cancel: float = 0.0      # когда поток сообщил: снята
 
 
 _orders: dict[tuple, LOrder] = {}
@@ -83,6 +89,13 @@ _unsettled: dict = {}                   # ключ -> (номер, когда с
 UNSETTLED_MAX_SEC = 2.0                 # новую на этой стороне не ставим (иначе пропустим паузу после исполнения)
 _lat = {k: deque(maxlen=200) for k in ("place", "cancel", "check")}
 _life: deque = deque(maxlen=200)        # сколько заявка простояла в стакане до решения снять
+_why: deque = deque(maxlen=3000)        # (когда, причина) снятий — что именно снимает заявку
+_by_oid: dict = {}                      # номер -> заявка (живые и снятые за 15 мин) — для потока биржи
+_seen_trades: dict = {}                 # номер сделки -> когда увидели (MINED/CONFIRMED той же сделки — пропуск)
+_orphans: list = []                     # [(когда, номер заявки, акций)]: исполнение пришло раньше ответа на постановку
+ORPHAN_SEC = 10.0
+stream = {"state": "", "since": 0.0, "events": 0, "fills": 0, "first": 0, "late": 0, "err": ""}
+_stream_task = None
 _placed_ts: deque = deque(maxlen=1000)  # когда ставили (сколько постановок за 10 минут)
 state = {"hb_id": "", "hb_last": 0.0, "hb_busy": False, "errors": 0, "last_error": "", "last_slow": 0.0,
          "balance": None, "balance_ts": 0.0}
@@ -108,9 +121,13 @@ def _now() -> float:
 
 def reset() -> None:
     """Для тестов."""
-    for d in (_orders, _pos, _last_fill, _backoff, _cancel_asap, _nf, _tok, _inflight, _unsettled):
+    for d in (_orders, _pos, _last_fill, _backoff, _cancel_asap, _nf, _tok, _inflight, _unsettled, _by_oid,
+              _seen_trades):
         d.clear()
     _ghosts.clear()
+    _orphans.clear()
+    _why.clear()
+    stream.update(state="", since=0.0, events=0, fills=0, first=0, late=0, err="")
     _day.update(ts=0.0, start=0.0, pnl=0.0)
     for s in (_busy, _loaded, _cleaned, _notified, _polling, _placing):
         s.clear()
@@ -232,26 +249,34 @@ def mine(w, now: float) -> dict:
             "Down": (bids["Down"], {round(1 - p, 6): q for p, q in bids["Up"].items()})}
 
 
-def wanted(w, side: str, now: float, has_order: bool) -> tuple[float | None, float]:
-    """(цена, акций) реальной заявки на этой стороне или (None, 0) — не ставить / снять."""
+def wanted_why(w, side: str, now: float, has_order: bool) -> tuple[float | None, float, str]:
+    """(цена, акций, "") реальной заявки на этой стороне или (None, 0, почему) — не ставить / снять."""
     if not is_on() or not rt.get("on") or (w.asset, w.tf) not in markets():     # ⏸ Пауза — тоже стоп
-        return None, 0.0
-    if not maker.in_zone(w, now) or maker.guarded(w.asset, now):
-        return None, 0.0
+        return None, 0.0, "реал выключен или пауза"
+    if not maker.in_zone(w, now):
+        return None, 0.0, "окно котирования кончилось"
+    if maker.guarded(w.asset, now):
+        return None, 0.0, "🛡 защита"
     key = (w.key, side)
     if maker.is_fast(variant()) and w.fast_until.get((variant(), side), 0.0) > now:   # ⚡ рывок против стороны
-        return None, 0.0
+        return None, 0.0, "⚡ пауза после рывка"
     if not has_order and now - _last_fill.get(key, 0.0) < rt.cooldown(w.tf):
-        return None, 0.0
-    price = maker.desired_price(w, side, now, variant(), mine=mine(w, now)[side])
+        return None, 0.0, "пауза после исполнения"
+    price, why = maker.quote(w, side, now, variant(), mine=mine(w, now)[side])
     if price is None:
-        return None, 0.0
+        return None, 0.0, why
     size = min(float(rt.get("live_size")), float(rt.get("live_max_shares")) - _pos.get(key, [0.0, 0.0])[0])
     room = float(rt.get("live_max_usd")) - _win_cost(w.key)
     size = min(size, math.floor(room / price + 1e-9))
     size = float(math.floor(size + 1e-9))
     if size < MIN_ORDER:
-        return None, 0.0
+        return None, 0.0, "лимит окна"
+    return price, size, ""
+
+
+def wanted(w, side: str, now: float, has_order: bool) -> tuple[float | None, float]:
+    """(цена, акций) реальной заявки на этой стороне или (None, 0) — не ставить / снять."""
+    price, size, _why_ = wanted_why(w, side, now, has_order)
     return price, size
 
 
@@ -273,9 +298,11 @@ async def _place(w, side: str, price: float, size: float, t_dec: float | None = 
         if oid and ok is not False:
             _lat_add("place", t1 - t0)
             _inflight.pop(key, None)
-            _orders[key] = LOrder(key=key, slug=w.slug, token=w.tokens[side], side=side, price=price, size=size,
-                                  oid=str(oid), placed=t1, checked=t1)
+            o = _orders[key] = LOrder(key=key, slug=w.slug, token=w.tokens[side], side=side, price=price, size=size,
+                                      oid=str(oid), placed=t1, checked=t1, t_dec=t0)
+            _by_oid[o.oid] = o
             _placed_ts.append(t1)
+            _adopt_orphans(o)
             storage.live_event(t0, "place", w.slug, side, str(oid), price, size, f"⏱{t1 - t0:.2f}")
             state["errors"] = 0
             reason = _cancel_asap.pop(key, None)
@@ -314,26 +341,41 @@ async def _refresh(o: LOrder) -> str:
     od = await c.get_order(order_id=o.oid)
     m = float(pm_client.field(od, "size_matched", 0) or 0)
     if m > o.matched + 1e-9:
-        _record_fill(o, m - o.matched)
+        _record_fill(o, m - o.matched, src="сверка")
         o.matched = m
     o.checked = _now()
     return str(pm_client.field(od, "status", "") or "").upper()
 
 
-def _record_fill(o: LOrder, q: float) -> None:
-    now = _now()
+def fill_note(o: LOrder, now: float, src: str) -> str:
+    """Когда исполнилась относительно постановки и решения снять. «поток» — время точное (биржа сообщает через
+    десятки мс), «сверка» — это время, когда бот узнал (до 0.5–1.5 с позже самого исполнения)."""
+    parts = [src, f"через {now - o.placed:.2f} с после постановки"]
+    if o.ex_live:
+        parts.append(f"биржа поставила через {o.ex_live - o.t_dec:.2f} с после решения")
+    if o.cancel_dec:
+        d = now - o.cancel_dec
+        if d >= 0:
+            parts.append(f"снять решили за {d:.2f} с до этого ({o.cancel_why})")
+        else:
+            parts.append(f"снять решили через {-d:.2f} с после ({o.cancel_why})")
+    return " · ".join(parts)
+
+
+def _record_fill(o: LOrder, q: float, src: str = "сверка", at: float | None = None) -> None:
+    now = _now() if at is None else at
     wkey, side = o.key
     w = maker._wins.get(wkey)
     asset, tf, start = wkey
     ctx = maker._context(w, side, now) if w is not None else {}
     fid = storage.fill_insert(ts=now, variant=LIVE_VARIANT_KEY, asset=asset, tf=tf, start_ts=start, side=side,
                               price=o.price, shares=round(q, 4), usd=round(q * o.price, 6),
-                              t_left=round(start + maker.DUR[tf] - now, 1), how="реальная", **ctx)
+                              t_left=round(start + maker.DUR[tf] - now, 1), how=src, **ctx)
     p = _pos.setdefault(o.key, [0.0, 0.0])
     p[0] += q
     p[1] += q * o.price
     _last_fill[o.key] = now
-    storage.live_event(now, "fill", o.slug, side, o.oid, o.price, q)
+    storage.live_event(now, "fill", o.slug, side, o.oid, o.price, q, fill_note(o, now, src))
     if w is not None:
         for dt in maker.MARKOUTS:
             maker._markouts.append((now + dt, fid, wkey, side, o.price, dt))
@@ -344,9 +386,16 @@ async def _cancel(key: tuple, reason: str, t_dec: float | None = None) -> bool:
     случившееся до снятия, досверяем в фоне. False — снять не получилось (сеть), повторим."""
     o = _orders.get(key)
     if o is None:
+        # заявки уже нет (исполнилась, пока снятие ждало очереди) — снимать нечего; ключ освобождаем, иначе
+        # сторона так и осталась бы «занятой» до конца окна (вызывающий уже пометил её)
+        if key not in _placing:
+            _busy.discard(key)
         return True
     _busy.add(key)
     t0 = t_dec if t_dec is not None else _now()
+    if not o.cancel_dec:
+        o.cancel_dec, o.cancel_why = t0, reason
+        _why.append((t0, why_kind(reason)))
     try:
         c = await pm_client.get_client()
         try:
@@ -601,15 +650,17 @@ def _react(w, side: str, now: float) -> None:
     """Условия для стороны кончились — снимаем сейчас (или сразу после постановки, если она в полёте)."""
     key = (w.key, side)
     if key in _placing:
-        if wanted(w, side, now, has_order=True)[0] is None:
-            _cancel_asap.setdefault(key, "условия закончились")
+        price, _s, why = wanted_why(w, side, now, has_order=True)
+        if price is None:
+            _cancel_asap.setdefault(key, f"условия закончились: {why}")
         return
     if key not in _orders or key in _busy:
         return
-    if wanted(w, side, now, has_order=True)[0] is None:
+    price, _s, why = wanted_why(w, side, now, has_order=True)
+    if price is None:
         _busy.add(key)
         try:
-            _spawn(_cancel(key, "условия закончились", t_dec=now))
+            _spawn(_cancel(key, f"условия закончились: {why}", t_dec=now))
         except RuntimeError:            # нет цикла (тесты без asyncio)
             _busy.discard(key)
 
@@ -664,6 +715,8 @@ async def step(now: float) -> None:
     _spawn(heartbeat(now))
     if _ghosts:
         _ghosts[:] = [g for g in _ghosts if g[0] > now]
+    if len(_by_oid) > 500 or len(_seen_trades) > 2000:
+        _prune(now)
     requote = float(settings.LIVE_FAST_REQUOTE_SEC if maker.is_fast(variant()) else settings.LIVE_REQUOTE_SEC)
     for w in list(maker._wins.values()):
         if now < w.start or (w.asset, w.tf) not in markets():
@@ -675,8 +728,9 @@ async def step(now: float) -> None:
         for side in maker.SIDES:
             key = (w.key, side)
             if key in _placing:                     # ставится: если условия уже кончились — снимем сразу после
-                if wanted(w, side, now, has_order=True)[0] is None:
-                    _cancel_asap.setdefault(key, "условия закончились")
+                price, _s, why = wanted_why(w, side, now, has_order=True)
+                if price is None:
+                    _cancel_asap.setdefault(key, f"условия закончились: {why}")
                 continue
             if key in _busy or _backoff.get(key, 0.0) > now:
                 continue
@@ -684,7 +738,7 @@ async def step(now: float) -> None:
             u = _unsettled.get(key)
             if o is None and u is not None and now - u[1] < UNSETTLED_MAX_SEC:
                 continue                            # снятая могла исполниться — ждём сверки (как пауза в тесте)
-            price, size = wanted(w, side, now, has_order=o is not None)
+            price, size, why = wanted_why(w, side, now, has_order=o is not None)
             if o is None:
                 if price is not None:
                     _busy.add(key)
@@ -692,7 +746,7 @@ async def step(now: float) -> None:
                     _spawn(_place(w, side, price, size, t_dec=now))
             elif price is None:
                 _busy.add(key)
-                _spawn(_cancel(key, "условия закончились", t_dec=now))
+                _spawn(_cancel(key, f"условия закончились: {why}", t_dec=now))
             elif abs(o.price - price) > EPS and now - o.placed >= requote:
                 _busy.add(key)
                 _spawn(_replace(w, side, price, t_dec=now))
@@ -715,11 +769,184 @@ async def slow(now: float) -> None:
         await redeem_due(now)
 
 
+# ----------------------------------------------------- поток своих заявок и сделок ----
+
+def why_kind(reason: str) -> str:
+    """Причина снятия без чисел — для подсчёта: «условия закончились: покупателей мало: 35% < 40%» →
+    «покупателей мало»."""
+    r = reason or "?"
+    if r.startswith("условия закончились"):
+        r = r.split(":", 1)[1].strip() if ":" in r else "условия закончились"
+    if r.startswith("⚡ рывок"):
+        return "⚡ рывок Binance"
+    return r.split(":", 1)[0].strip()
+
+
+def _prune(now: float) -> None:
+    for oid, o in list(_by_oid.items()):
+        if now - o.placed > 900 and (o.key not in _orders or _orders[o.key] is not o):
+            _by_oid.pop(oid, None)
+    for tid, t in list(_seen_trades.items()):
+        if now - t > 900:
+            _seen_trades.pop(tid, None)
+
+
+def _shares(x, o: LOrder) -> float:
+    """Акции из события биржи (на случай, если пришли в микро-единицах 1e6)."""
+    q = float(x)
+    if q > o.size * 100:
+        q /= 1_000_000
+    return q
+
+
+def _stream_fill(o: LOrder, q: float, at: float | None = None) -> None:
+    """Поток биржи сообщил об исполнении: записываем сразу (время точное). Сверка потом добавит только то,
+    чего поток не показал, — дважды одно исполнение не запишется."""
+    stream["fills"] += 1
+    o.stream_seen = min(o.size, o.stream_seen + q)
+    extra = o.stream_seen - o.matched
+    if extra <= 1e-6:
+        stream["late"] += 1                 # сверка узнала раньше потока
+        return
+    stream["first"] += 1
+    _record_fill(o, extra, src="поток", at=at)
+    o.matched = o.stream_seen
+    if o.matched >= o.size - 1e-9 and _orders.get(o.key) is o:
+        _orders.pop(o.key, None)            # исполнилась целиком — на бирже её уже нет
+
+
+def on_user_event(ev, now: float | None = None) -> None:
+    """Событие потока биржи о наших заявках и сделках (user channel)."""
+    now = _now() if now is None else now
+    stream["events"] += 1
+    typ = str(pm_client.field(ev, "type") or "").lower()
+    p = pm_client.field(ev, "payload")
+    if p is None:
+        return
+    if typ == "trade":
+        tid = str(pm_client.field(p, "id") or "")
+        if not tid or tid in _seen_trades:
+            return                          # MINED / CONFIRMED той же сделки
+        _seen_trades[tid] = now
+        for mo in pm_client.field(p, "maker_orders") or ():
+            oid = str(pm_client.field(mo, "order_id") or "")
+            amount = pm_client.field(mo, "matched_amount") or 0
+            o = _by_oid.get(oid)
+            if o is None:
+                # может быть наша заявка, на постановку которой биржа ещё не ответила, — подождём её номер
+                if oid:
+                    _orphans.append((now, oid, amount))
+                    if len(_orphans) > 200:
+                        del _orphans[:100]
+                continue
+            try:
+                q = _shares(amount, o)
+            except (TypeError, ValueError):
+                continue
+            if q > 0:
+                _stream_fill(o, q)
+    elif typ == "order":
+        o = _by_oid.get(str(pm_client.field(p, "id") or ""))
+        if o is None:
+            return
+        et = str(pm_client.field(p, "order_event_type") or "").upper()
+        if et == "PLACEMENT" and not o.ex_live:
+            o.ex_live = now
+        elif et == "CANCELLATION" and not o.ex_cancel:
+            o.ex_cancel = now
+
+
+def _adopt_orphans(o: LOrder) -> None:
+    """Номер заявки пришёл — забрать исполнения, которые поток показал раньше (с их настоящим временем)."""
+    if not _orphans:
+        return
+    now = _now()
+    keep = []
+    for t, oid, amount in _orphans:
+        if oid == o.oid:
+            try:
+                q = _shares(amount, o)
+            except (TypeError, ValueError):
+                continue
+            if q > 0:
+                _stream_fill(o, q, at=t)
+        elif now - t < ORPHAN_SEC:
+            keep.append((t, oid, amount))
+    _orphans[:] = keep
+
+
+def _user_spec():
+    from polymarket.streams import UserSpec
+    return UserSpec()
+
+
+async def _user_stream() -> None:
+    c = await pm_client.get_client()
+    handle = await c.subscribe(_user_spec())
+    stream.update(state="✅", since=_now(), err="")
+    try:
+        async for ev in handle:
+            try:
+                on_user_event(ev)
+            except Exception as exc:  # noqa: BLE001 — одно кривое событие не должно рвать поток
+                log.warning("💰 событие потока: %s", exc)
+            if not is_on():
+                break
+    finally:
+        try:
+            await handle.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def user_stream_forever() -> None:
+    """Поток своих заявок и сделок биржи: об исполнении узнаём через десятки мс (сверка раз в 0.5 с — запасная)."""
+    while True:
+        if not is_on():
+            stream["state"] = ""
+            await asyncio.sleep(2.0)
+            continue
+        try:
+            await _user_stream()
+            if is_on():
+                stream.update(state="⚠️", err="поток закрылся — переподключаюсь")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            stream.update(state="⚠️", err=f"{type(exc).__name__}: {exc}"[:200])
+            log.warning("💰 поток исполнений: %s", exc)
+        await asyncio.sleep(15.0 if stream["state"] == "⚠️" else 1.0)
+
+
+def why_text(now: float, minutes: int = 10, top: int = 4) -> str:
+    """Что снимало заявки за последние minutes минут."""
+    c: dict = {}
+    for t, k in _why:
+        if now - t <= minutes * 60:
+            c[k] = c.get(k, 0) + 1
+    if not c:
+        return ""
+    items = sorted(c.items(), key=lambda kv: -kv[1])[:top]
+    return f"🧾 снимали за {minutes} мин: " + ", ".join(f"{k} — {n}" for k, n in items)
+
+
+def stream_text() -> str:
+    if not stream["state"]:
+        return ""
+    if stream["state"] == "✅":
+        return (f"📡 поток исполнений биржи: ✅ (исполнений {stream['fills']}, раньше сверки {stream['first']}, "
+                f"позже {stream['late']})")
+    return f"📡 поток исполнений биржи: ⚠️ {stream['err']} — исполнения узнаю сверкой раз в 0.5 с"
+
+
 async def run_forever() -> None:
     if on_threat not in maker.threat_hooks:
         maker.threat_hooks.append(on_threat)
     book_stream.add_listener(on_book)
     load_latency()
+    global _stream_task
+    if _stream_task is None or _stream_task.done():
+        _stream_task = asyncio.get_running_loop().create_task(user_stream_forever())
     while True:
         now = _now()
         try:
@@ -762,8 +989,10 @@ def status_line(now: float | None = None) -> str:
     mk = ", ".join(f"{a.upper()} {t}" for a, t in sorted(markets()))
     won = won_today(now)
     lt = latency_text(now)
+    extra = [x for x in (stream_text(), why_text(now)) if x]
     return (f"💰 Реальные заявки: ✅ вариант {variant()} на {mk}, {rt.get('live_size'):g} акц.; "
             f"в стакане: {live}; за сутки {day_pnl(now, fresh=True):+.2f}$"
             + (f"; к получению на сайте (Claim) за сутки ${won:.2f}" if won > 0 else "")
             + (f"\n{lt}" if lt else "")
+            + "".join(f"\n{x}" for x in extra)
             + (f"\n⚠️ последняя ошибка: {state['last_error']}" if state["errors"] else ""))

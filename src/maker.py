@@ -310,36 +310,46 @@ def guarded(asset: str, now: float) -> bool:
 
 
 def book_ok(token: str, now: float) -> bool:
+    return not book_problem(token, now)               # нет / устарел / кривой (покупка ≥ продажи) — не котируем
+
+
+def book_problem(token: str, now: float) -> str:
+    """Почему по стакану токена котировать нельзя ("" — можно)."""
     b = book_stream.get_book(token)
     if not b or not b.get("bids") or not b.get("asks"):
-        return False
+        return "нет стакана"
     if now * 1000 - (b.get("received_ms") or 0) > STALE_BOOK_SEC * 1000:
-        return False
-    return max(b["bids"]) < min(b["asks"]) - EPS      # кривой стакан (покупка ≥ продажи) — не котируем
+        return "стакан устарел"
+    if max(b["bids"]) >= min(b["asks"]) - EPS:
+        return "стакан кривой"
+    return ""
 
 
-def desired_price(w: Win, side: str, now: float, variant: str = "A", mine: tuple | None = None) -> float | None:
-    """Цена, по которой вариант хочет стоять на этой стороне, или None — не котировать.
+def quote(w: Win, side: str, now: float, variant: str = "A", mine: tuple | None = None) -> tuple[float | None, str]:
+    """(цена, по которой вариант хочет стоять на этой стороне, "") или (None, почему не котировать).
     mine — наши реальные заявки в стакане этого токена: ({цена: акций} покупок, {цена: акций} продаж — это
     зеркало наших заявок на другой стороне). Реал решает по стакану БЕЗ себя — так же, как тест (бумажных
     заявок в стакане нет). До v6.5 реал видел себя: заявка, перебившая цену на тик, одна стоит на лучшей
     покупке → «покупателей нет» → реал тут же снимал её и через полсекунды ставил снова."""
     token = w.tokens[side]
-    if not book_ok(token, now):
-        return None
+    bad = book_problem(token, now)
+    if bad:
+        return None, bad
     mb, ma = mine or (None, None)
     bid, _bsz, ask, _asz = book_stream.top_of_book(token, mb, ma)
     if bid is None or ask is None:
-        return None
+        return None, "в стакане только мы"
     tick = book_stream.tick_size(token) or 0.01
     spec = globals()["spec"](variant)
     mid = (bid + ask) / 2
     if (spec["sides"] == "fav" and mid < 0.5 - EPS) or (spec["sides"] == "dog" and mid >= 0.5 - EPS):
-        return None
+        return None, "не та сторона (фаворит/аутсайдер)"
     if spec.get("min_elapsed") and (now - w.start) < spec["min_elapsed"] * DUR[w.tf]:
-        return None
-    if spec.get("imb") and imbalance(token, mine) < imb_min(variant) - EPS:
-        return None
+        return None, "рано в окне"
+    if spec.get("imb"):
+        im, th = imbalance(token, mine), imb_min(variant)
+        if im < th - EPS:
+            return None, f"покупателей мало: {im * 100:.0f}% < {th * 100:.0f}%"
     price = bid + spec["offset"] * tick
     if spec["improve"] and rt.get("improve") and ask - bid >= 2 * tick - EPS:
         price = bid + tick
@@ -352,13 +362,18 @@ def desired_price(w: Win, side: str, now: float, variant: str = "A", mine: tuple
         if price >= own_ask - EPS:
             price = round(round((own_ask - tick) / tick) * tick, 6)
             if price < bid - EPS:
-                return None
+                return None, "купили бы у себя"
     if price >= ask - EPS:                      # только мейкер: не пересекаем продажу
-        return None
+        return None, "пересекла бы продажу"
     lo = max(rt.get("min_price"), spec.get("min_price") or 0.0)
     if not (lo - EPS <= price <= rt.get("max_price") + EPS):
-        return None
-    return price
+        return None, f"цена {price:.2f} вне {lo:.2f}–{rt.get('max_price'):.2f}"
+    return price, ""
+
+
+def desired_price(w: Win, side: str, now: float, variant: str = "A", mine: tuple | None = None) -> float | None:
+    """Цена, по которой вариант хочет стоять на этой стороне, или None — не котировать (см. quote)."""
+    return quote(w, side, now, variant, mine)[0]
 
 
 def imbalance(token: str, mine: tuple | None = None) -> float:

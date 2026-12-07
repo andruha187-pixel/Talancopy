@@ -402,7 +402,8 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
         if isinstance(g, Exception):
             log.warning("Страна сервера: %s", g)
             g = None
-        return (speed.text(res, live.latency_text(), geo_info=g, geo_tried=True),
+        lt = "\n".join(x for x in (live.latency_text(), live.stream_text()) if x)
+        return (speed.text(res, lt, geo_info=g, geo_tried=True),
                 _menu((Btn("🔄 Замерить ещё", callback_data="sp"), BACK)))
     if cmd == "fx":
         try:
