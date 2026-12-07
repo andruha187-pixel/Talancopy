@@ -101,6 +101,7 @@ def reset() -> None:
     """Для тестов."""
     for d in (_orders, _pos, _last_fill, _backoff, _cancel_asap, _nf, _tok):
         d.clear()
+    _day.update(ts=0.0, start=0.0, pnl=0.0)
     for s in (_busy, _loaded, _cleaned, _notified, _polling, _placing):
         s.clear()
     for q in _lat.values():
@@ -435,9 +436,16 @@ async def heartbeat(now: float) -> None:
 
 # ---------------------------------------------------------- итоги и погашение ----
 
-def day_pnl(now: float) -> float:
-    return sum(f["pnl"] for f in storage.fills_between(stats.day_start(now), now + 1)
-               if f["variant"] == LIVE_VARIANT_KEY and f["pnl"] is not None)
+_day = {"ts": 0.0, "start": 0.0, "pnl": 0.0}
+
+
+def day_pnl(now: float, fresh: bool = False) -> float:
+    """Итог реала за сутки. Считается одним запросом и не чаще раза в 5 с (цикл реала крутится 20 раз в секунду —
+    раньше здесь каждый раз выгружались все исполнения дня, и бот тормозил)."""
+    start = stats.day_start(now)
+    if fresh or now - _day["ts"] >= 5.0 or _day["start"] != start:
+        _day.update(ts=now, start=start, pnl=storage.variant_pnl_since(LIVE_VARIANT_KEY, start))
+    return _day["pnl"]
 
 
 async def check_day_loss(now: float) -> None:
@@ -472,7 +480,7 @@ async def report_settled(now: float) -> None:
                 parts.append(f"{s} {sh:g} акц. по {usd / sh:.2f}")
         pnl = sum(f["pnl"] or 0.0 for f in fl)
         await _say(f"💰 {r['asset'].upper()} {r['tf']} {r['slug'].rsplit('-', 1)[-1]}: {', '.join(parts)} → "
-                   f"исход {r['outcome']}, итог {pnl:+.2f}$. За сутки: {day_pnl(now):+.2f}$")
+                   f"исход {r['outcome']}, итог {pnl:+.2f}$. За сутки: {day_pnl(now, fresh=True):+.2f}$")
 
 
 async def redeem_due(now: float) -> None:
@@ -664,8 +672,7 @@ async def run_forever() -> None:
 
 def won_today(now: float) -> float:
     """Выигрыш реала за сутки (акций победившей стороны = $ к получению на сайте)."""
-    return sum(f["shares"] for f in storage.fills_between(stats.day_start(now), now + 1)
-               if f["variant"] == LIVE_VARIANT_KEY and f["won"] == 1)
+    return storage.variant_won_shares_since(LIVE_VARIANT_KEY, stats.day_start(now))
 
 
 def latency_text() -> str:
@@ -685,7 +692,7 @@ def status_line(now: float | None = None) -> str:
     won = won_today(now)
     lt = latency_text()
     return (f"💰 Реальные заявки: ✅ вариант {variant()} на {mk}, {rt.get('live_size'):g} акц.; "
-            f"в стакане: {live}; за сутки {day_pnl(now):+.2f}$"
+            f"в стакане: {live}; за сутки {day_pnl(now, fresh=True):+.2f}$"
             + (f"; к получению на сайте (Claim) за сутки ${won:.2f}" if won > 0 else "")
             + (f"\n{lt}" if lt else "")
             + (f"\n⚠️ последняя ошибка: {state['last_error']}" if state["errors"] else ""))

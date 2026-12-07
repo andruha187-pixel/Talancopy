@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS mk_fills (
 );
 CREATE INDEX IF NOT EXISTS idx_mkf_ts ON mk_fills(ts);
 CREATE INDEX IF NOT EXISTS idx_mkf_win ON mk_fills(asset, tf, start_ts);
+CREATE INDEX IF NOT EXISTS idx_mkf_var_ts ON mk_fills(variant, ts);
 CREATE TABLE IF NOT EXISTS mk_orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL, variant TEXT, asset TEXT, tf TEXT, start_ts INTEGER, side TEXT, action TEXT, price REAL,
@@ -181,6 +182,19 @@ def fills_for_window(asset: str, tf: str, start_ts: int) -> list[dict]:
     rows = conn().execute("SELECT * FROM mk_fills WHERE asset=? AND tf=? AND start_ts=? ORDER BY ts",
                           (asset, tf, int(start_ts))).fetchall()
     return [dict(r) for r in rows]
+
+
+def variant_pnl_since(variant: str, t0: float) -> float:
+    """Итог закрытых исполнений варианта с момента t0 — одним запросом (без выгрузки всех исполнений)."""
+    r = conn().execute("SELECT COALESCE(SUM(pnl), 0) FROM mk_fills WHERE variant=? AND ts>=? AND pnl IS NOT NULL",
+                       (variant, t0)).fetchone()
+    return float(r[0] or 0.0)
+
+
+def variant_won_shares_since(variant: str, t0: float) -> float:
+    r = conn().execute("SELECT COALESCE(SUM(shares), 0) FROM mk_fills WHERE variant=? AND ts>=? AND won=1",
+                       (variant, t0)).fetchone()
+    return float(r[0] or 0.0)
 
 
 def fills_between(t0: float, t1: float) -> list[dict]:
