@@ -17,7 +17,11 @@
   race.csv     — 🏁 гонка потоков: на каждом рывке BTC — через сколько мс после первого его принёс каждый поток
                  (спот и фьючерсы Binance — сделки и лучшая цена, Coinbase, стакан Polymarket);
   speed.csv    — ⏱ где наша секунда (v7.1): опоздание бота, стакана Polymarket, сделок Binance и части пробных
-                 заявок / выстрелов — на рывке и спокойно (замеров, 10%, медиана, 90%, максимум, мс).
+                 заявок / выстрелов — на рывке и спокойно (замеров, 10%, медиана, 90%, максимум, мс);
+  sp_markets.csv, sp_snap.csv, sp_trades.csv, sp_events.csv, sp_ticks.csv — 🏟 спорт (v7.2): рынки идущих матчей
+                 (задержка тейкера, шаг, объём), снимки стакана обоих исходов, сделки, перемены счёта / периода,
+                 🎯 каждое изменение лучших цен за минуту до и полторы после смены счёта
+                 (всё, кроме рынков, — за последние SPORT_EXPORT_DAYS дня).
 Раз в сутки (REPORT_HOUR:05 по REPORT_TZ) — сообщение с итогом прошедших суток.
 """
 from __future__ import annotations
@@ -76,6 +80,12 @@ def build_files(now: float | None = None) -> list[str]:
         _write(z, "live.csv", c.execute("SELECT * FROM mk_live ORDER BY id"))
         _write(z, "redeem.csv", c.execute("SELECT * FROM mk_redeem ORDER BY ts"))
         _write(z, "race.csv", c.execute("SELECT * FROM mk_race ORDER BY id"))
+        sp_edge = now - float(settings.SPORT_EXPORT_DAYS) * 86400
+        _write(z, "sp_markets.csv", c.execute("SELECT * FROM sp_markets ORDER BY ts"))
+        _write(z, "sp_snap.csv", c.execute("SELECT * FROM sp_snap WHERE ts>=? ORDER BY ts", (sp_edge,)))
+        _write(z, "sp_trades.csv", c.execute("SELECT * FROM sp_trades WHERE ts>=? ORDER BY ts", (sp_edge,)))
+        _write(z, "sp_events.csv", c.execute("SELECT * FROM sp_events WHERE ts>=? ORDER BY ts", (sp_edge,)))
+        _write(z, "sp_ticks.csv", c.execute("SELECT * FROM sp_ticks WHERE ts>=? ORDER BY ts", (sp_edge,)))
         with z.open("speed.csv", "w") as raw:
             w = io.TextIOWrapper(raw, encoding="utf-8", newline="")
             cw = csv.writer(w)

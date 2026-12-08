@@ -30,11 +30,12 @@ def _tfs(raw: str) -> list:
 
 
 VARIANT_KEYS = "AGIJKLMNPSTUVFHCEBD"
-SCHEMA = 13                     # 2 — пауза (06.12); 3 — быстрые G/H/I; 4 — J, K; 5 — тень реала S; 6 — L, реал J;
+SCHEMA = 14                     # 2 — пауза (06.12); 3 — быстрые G/H/I; 4 — J, K; 5 — тень реала S; 6 — L, реал J;
                                 # 7 — реал не видит себя в стакане (v6.5); 8 — точное время исполнений (v6.6);
                                 # 9 — гонка потоков (v6.7); 10 — честная бумага: настоящие задержки, M/N/P (v6.8)
                                 # 11 — снайперы-тейкеры T/U/V (v6.9); 12 — удержание тейкера, реал-снайпер (v7.0)
                                 # 13 — замер «где наша секунда», итог окна по средним Chainlink (v7.1)
+                                # 14 — 🏟 спорт, шаг 1: сбор данных по матчам (v7.2)
 
 
 def _variants(raw: str) -> list:
@@ -76,6 +77,7 @@ def defaults() -> dict:
         "live_max_usd": float(settings.LIVE_MAX_USD),
         "live_day_loss": float(settings.LIVE_DAY_LOSS),
         "probe_on": False,                  # 🧪 пробные заявки для замера задержек (📶)
+        "sport_on": True,                   # 🏟 сбор данных по идущим матчам (без денег)
     }
 
 
@@ -160,6 +162,13 @@ V71_NEWS = ("⏱ Обновление v7.1 — ищем, где теряется
             "не замораживает бота. 5) Снайпер не покупает дешевле 0.20. Реал не включай.")
 
 
+V72_NEWS = ("🏟 Обновление v7.2 — спорт, шаг 1: сбор данных без денег. Бот слушает поток матчей Polymarket и "
+            "стаканы рынков идущих игр (до 30 рынков, не больше 3 матчей одной лиги): задержку тейкеров у каждого "
+            "рынка, спред, сделки и 🎯 что делает стакан за минуту до и полторы после смены счёта. Ничего не "
+            "покупает. Сводка — кнопка 🏟 Спорт в меню. 🧪 Пробные заявки выключены — замер задержек закончен. "
+            "Через сутки пришли 📤 — по данным решим, где у мейкера есть шанс собрать пару исходов дешевле $1.")
+
+
 def migrate(now: float) -> str:
     """Обновление схемы. 1→: исполнения первого теста (без паузы) — в отдельные варианты A1/B1/C1/D1, варианты и
     паузы — новые по умолчанию. 2/3→4: включить варианты v5 (A, G, I, J, K), реал — на I, если его не меняли.
@@ -168,23 +177,27 @@ def migrate(now: float) -> str:
     if cur == SCHEMA:
         return ""
     c = storage.conn()
+    if cur == 13:
+        set("probe_on", False)                      # 🧪 замер задержек v7.1 закончен — пробы больше не нужны
+        storage.set_setting("schema", SCHEMA)
+        return V72_NEWS
     if cur == 12:
         storage.set_setting("schema", SCHEMA)
-        return V71_NEWS
+        return V72_NEWS + "\n\n" + V71_NEWS
     if cur == 11:
         storage.set_setting("schema", SCHEMA)
-        return V71_NEWS + "\n\n" + V70_NEWS
+        return V72_NEWS + "\n\n" + V71_NEWS + "\n\n" + V70_NEWS
     if cur == 10:
         on = get("variants")
         set("variants", [v for v in VARIANT_KEYS if v in list(on) + SNIPERS])
         storage.set_setting("schema", SCHEMA)
-        return V71_NEWS + "\n\n" + V70_NEWS + "\n\n" + SNIPER_NEWS
+        return V72_NEWS + "\n\n" + V71_NEWS + "\n\n" + V70_NEWS + "\n\n" + SNIPER_NEWS
     if cur in (8, 9):
         on = get("variants")
         set("variants", [v for v in VARIANT_KEYS if v in list(on) + ["M", "N", "P"] + SNIPERS])
         storage.set_setting("schema", SCHEMA)
         storage.set_setting("schema_since", now)
-        return V71_NEWS + "\n\n" + V70_NEWS + "\n\n" + SNIPER_NEWS + "\n\n" + ("🧪 Обновление v6.8 — честная бумага. На рывке Binance снятие заявки идёт до биржи 0.38 с (медиана, "
+        return V72_NEWS + "\n\n" + V71_NEWS + "\n\n" + V70_NEWS + "\n\n" + SNIPER_NEWS + "\n\n" + ("🧪 Обновление v6.8 — честная бумага. На рывке Binance снятие заявки идёт до биржи 0.38 с (медиана, "
                 "бывает и секунды: на бирже толчея), а не 0.15 с, как считал тест, — поэтому бумага «успевала уйти» "
                 "от снайперов, а реал нет. Теперь у всех вариантов настоящие задержки биржи по видам (постановка, "
                 "снятие, перестановка, снятие на рывке) с разбросом — из замера реала. Добавлены кандидаты: M — как J, "

@@ -39,6 +39,7 @@ SITE_ONLY = {"IE", "JP", "MT", "NL", "KR"}
 _pm_lag: deque = deque(maxlen=3000)      # мс: получили − отметка Polymarket
 _bn_lag: deque = deque(maxlen=3000)      # мс: получили − время сделки Binance
 _loop_lag: deque = deque(maxlen=3000)    # мс: на сколько шаг проснулся позже, чем просил
+foreign: set = set()                     # токены не крипты (🏟 рынки матчей) — в замер потока Polymarket не берём
 last_ping: dict = {}
 # v7.1: то же отдельно на рывке (j) и в спокойное время (c)
 JUMP_HOLD_SEC = 2.0                      # после хода ≥ JUMP_K ATR за 1 с — «рывок» столько секунд
@@ -87,13 +88,13 @@ def add_parts(kind: str, wait: float, sign: float, net: float, jump: bool) -> No
 
 
 def on_pm_book(_asset, recv_ms, server_ms) -> None:
-    if server_ms:
+    if server_ms and _asset not in foreign:
         _pm_lag.append(recv_ms - server_ms)
         _add("pm", recv_ms - server_ms, recv_ms / 1000.0)
 
 
 def on_pm_trade(_asset, _price, _size, _side, server_ms, recv_ms) -> None:
-    if server_ms:
+    if server_ms and _asset not in foreign:
         _pm_lag.append(recv_ms - server_ms)
         _add("pm", recv_ms - server_ms, recv_ms / 1000.0)
 

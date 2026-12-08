@@ -21,7 +21,7 @@ from telegram.ext import Application, CommandHandler, CallbackQueryHandler, Cont
 
 from config import ALL_COINS, settings
 from src import (atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, race, reporting,
-                 runtime_state as rt, speed, stats, storage)
+                 runtime_state as rt, speed, sports, stats, storage)
 
 log = logging.getLogger("telegram")
 
@@ -128,7 +128,7 @@ def main_markup() -> InlineKeyboardMarkup:
     return _menu((Btn("📊 Статистика", callback_data="sta"), Btn("📤 Файлы", callback_data="fx")),
                  (Btn("⚙️ Настройки", callback_data="se"), onoff),
                  (Btn("💰 Реальные деньги", callback_data="lv"), Btn("📶 Скорость", callback_data="sp")),
-                 (Btn("🔄 Обновить", callback_data="m"),))
+                 (Btn("🏟 Спорт", callback_data="spo"), Btn("🔄 Обновить", callback_data="m")))
 
 
 def live_text(head: str = "") -> str:
@@ -450,6 +450,14 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
         pb = "🧪 Пробные заявки: выключить" if rt.get("probe_on") else "🧪 Пробные заявки: включить"
         return (head + speed.text(res, lt, geo_info=g, geo_tried=True) + (f"\n\n{rc}" if rc else ""),
                 _menu((Btn(pb, callback_data="sp:probe"),), (Btn("🔄 Замерить ещё", callback_data="sp"), BACK)))
+    if cmd == "spo":
+        head = ""
+        if len(parts) > 1 and parts[1] == "on":
+            rt.set("sport_on", not rt.get("sport_on"))
+            head = ("▶️ Сбор данных по матчам включён." if rt.get("sport_on") else
+                    "⏸ Сбор данных по матчам выключен.") + "\n\n"
+        btn = Btn("⏸ Остановить сбор" if rt.get("sport_on") else "▶️ Включить сбор", callback_data="spo:on")
+        return head + sports.text(), _menu((btn,), (Btn("🔄 Обновить", callback_data="spo"), BACK))
     if cmd == "fx":
         try:
             n = await reporting.send_files(send_document)

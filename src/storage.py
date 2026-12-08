@@ -5,7 +5,9 @@
   mk_windows   — окна, где котировали: страйк, исход, сколько купили по сторонам, итог;
   mk_fills     — тестовые исполнения: цена, объём, очередь, стакан, цена монеты, маркаут, итог;
   mk_orders    — журнал заявок (поставил / переставил / снял / исполнилась) — для разбора;
-  mk_guard     — срабатывания 🛡 защиты от рывков.
+  mk_guard     — срабатывания 🛡 защиты от рывков;
+  sp_*         — 🏟 спорт, шаг 1 (v7.2): рынки идущих матчей, снимки стакана, сделки, события счёта,
+                 🎯 изменения стакана вокруг смены счёта (sp_ticks).
 Без постоянного тома на /app/data база создаётся заново при каждом деплое.
 """
 from __future__ import annotations
@@ -66,6 +68,28 @@ CREATE TABLE IF NOT EXISTS mk_race (
     spot REAL, spot_bt REAL, fut REAL, fut_bt REAL, cb REAL, pm REAL, dur REAL
 );
 CREATE INDEX IF NOT EXISTS idx_mkr_ts ON mk_race(ts);
+CREATE TABLE IF NOT EXISTS sp_markets (
+    id TEXT PRIMARY KEY, ts REAL, game TEXT, league TEXT, question TEXT, mtype TEXT, outcomes TEXT,
+    tok_a TEXT, tok_b TEXT, delay_ms REAL, sec_delay REAL, tick REAL, volume REAL, liquidity REAL, start TEXT
+);
+CREATE TABLE IF NOT EXISTS sp_snap (
+    ts REAL, mid TEXT, bid_a REAL, ask_a REAL, bid_b REAL, ask_b REAL,
+    bsz_a REAL, asz_a REAL, bsz_b REAL, asz_b REAL, age_ms REAL
+);
+CREATE INDEX IF NOT EXISTS idx_sps_ts ON sp_snap(ts);
+CREATE TABLE IF NOT EXISTS sp_trades (
+    ts REAL, mid TEXT, outcome INTEGER, price REAL, size REAL, side TEXT, server_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_spt_ts ON sp_trades(ts);
+CREATE TABLE IF NOT EXISTS sp_events (
+    ts REAL, game TEXT, league TEXT, status TEXT, live INTEGER, ended INTEGER, score TEXT, period TEXT,
+    elapsed TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_spe_ts ON sp_events(ts);
+CREATE TABLE IF NOT EXISTS sp_ticks (
+    ts REAL, mid TEXT, bid REAL, ask REAL, bsz REAL, asz REAL, server_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_spk_ts ON sp_ticks(ts);
 """
 
 RACE_FEEDS = ("spot", "spot_bt", "fut", "fut_bt", "cb", "pm")
@@ -268,6 +292,67 @@ def redeem_set(slug: str, condition_id: str | None, status: str, note: str = "",
                    (slug, condition_id, status, ts or time.time(), note[:300]))
 
 
+# ------------------------------------------------------------------ 🏟 спорт ----
+
+SPORT_KEEP_DAYS = 7
+
+
+def sp_market(row: dict) -> None:
+    cols = ("id", "ts", "game", "league", "question", "mtype", "outcomes", "tok_a", "tok_b", "delay_ms", "sec_delay",
+            "tick", "volume", "liquidity", "start")
+    conn().execute(f"INSERT OR REPLACE INTO sp_markets({', '.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                   tuple(row.get(k) for k in cols))
+
+
+def sp_snaps(rows: list[tuple]) -> None:
+    if not rows:
+        return
+    c = conn()
+    c.execute("BEGIN")
+    try:
+        c.executemany("INSERT INTO sp_snap(ts, mid, bid_a, ask_a, bid_b, ask_b, bsz_a, asz_a, bsz_b, asz_b, age_ms) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+        c.execute("COMMIT")
+    except Exception:
+        c.execute("ROLLBACK")
+        raise
+
+
+def sp_trades(rows: list[tuple]) -> None:
+    if not rows:
+        return
+    c = conn()
+    c.execute("BEGIN")
+    try:
+        c.executemany("INSERT INTO sp_trades(ts, mid, outcome, price, size, side, server_ms) VALUES(?,?,?,?,?,?,?)",
+                      rows)
+        c.execute("COMMIT")
+    except Exception:
+        c.execute("ROLLBACK")
+        raise
+
+
+def sp_ticks(rows: list[tuple]) -> None:
+    """🎯 Каждое изменение лучших цен первого исхода вокруг смены счёта: (ts, рынок, bid, ask, объёмы, отметка биржи)."""
+    if not rows:
+        return
+    c = conn()
+    c.execute("BEGIN")
+    try:
+        c.executemany("INSERT INTO sp_ticks(ts, mid, bid, ask, bsz, asz, server_ms) VALUES(?,?,?,?,?,?,?)", rows)
+        c.execute("COMMIT")
+    except Exception:
+        c.execute("ROLLBACK")
+        raise
+
+
+def sp_event(ts: float, game: str, league: str, status: str, live: bool, ended: bool, score: str, period: str,
+             elapsed: str) -> None:
+    conn().execute("INSERT INTO sp_events(ts, game, league, status, live, ended, score, period, elapsed) "
+                   "VALUES(?,?,?,?,?,?,?,?,?)", (ts, game, league, status, int(bool(live)), int(bool(ended)), score,
+                                                  period, elapsed))
+
+
 def table_rows(table: str, since_ts: float = 0.0) -> tuple[list[str], list[tuple]]:
     """Для выгрузки: колонки и строки таблицы (по времени ts / start_ts не раньше since_ts)."""
     if table not in ("mk_windows", "mk_fills", "mk_orders", "mk_guard", "mk_live", "mk_redeem", "mk_race"):
@@ -285,4 +370,7 @@ def prune(keep_days: int, now: float | None = None) -> None:
     c = conn()
     c.execute("DELETE FROM mk_orders WHERE ts<?", (edge,))
     c.execute("DELETE FROM mk_race WHERE ts<?", (edge,))
+    sp_edge = now - min(keep_days, SPORT_KEEP_DAYS) * 86400        # 🏟 снимков много — держим меньше
+    for t in ("sp_snap", "sp_trades", "sp_events", "sp_ticks"):
+        c.execute(f"DELETE FROM {t} WHERE ts<?", (sp_edge,))
     c.execute("UPDATE mk_windows SET path=NULL WHERE start_ts<? AND path IS NOT NULL", (int(edge),))
