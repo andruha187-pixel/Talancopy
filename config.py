@@ -150,6 +150,15 @@ class Settings:
     # 🧪 Пробные заявки для замера задержек (FAK-покупка по 0.01 — не исполняется): на рывке не чаще, спокойно — раз в
     PROBE_JUMP_COOL_SEC: float = _get_float("PROBE_JUMP_COOL_SEC", 10.0)
     PROBE_CALM_SEC: float = _get_float("PROBE_CALM_SEC", 30.0)
+    # 🏟 Спорт, шаг 1 (сбор данных без денег): сколько рынков матчей слушать, сколько на матч, сколько матчей одной
+    # лиги (чтобы увидеть разные лиги), как часто снимок стакана, рынки с объёмом меньше — пропускаем; в выгрузке —
+    # последние N дней снимков и сделок
+    SPORT_MAX_MARKETS: int = _get_int("SPORT_MAX_MARKETS", 30)
+    SPORT_PER_GAME: int = _get_int("SPORT_PER_GAME", 2)
+    SPORT_PER_LEAGUE: int = _get_int("SPORT_PER_LEAGUE", 3)
+    SPORT_SNAP_SEC: float = _get_float("SPORT_SNAP_SEC", 5.0)
+    SPORT_MIN_VOLUME: float = _get_float("SPORT_MIN_VOLUME", 2000.0)
+    SPORT_EXPORT_DAYS: float = _get_float("SPORT_EXPORT_DAYS", 2.0)
     RACE_BOOKTICKER: bool = os.getenv("RACE_BOOKTICKER", "true").lower() in ("1", "true", "yes", "on")
     RACE_K_BIG: float = float(os.getenv("RACE_K_BIG", "0.15"))
     RACE_PM_SMALL: float = float(os.getenv("RACE_PM_SMALL", "0.015"))
