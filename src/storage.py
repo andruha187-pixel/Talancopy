@@ -437,7 +437,8 @@ def wx_market_resolve(cid: str, winner: int | None, up_idx: int | None = None) -
 
 
 def wx_markets_where(status: str, limit: int, tfs: list[str] | None = None, end_before: float | None = None,
-                     oldest_first: bool = False, coin: str | None = None) -> list[dict]:
+                     oldest_first: bool = False, coin: str | None = None,
+                     coins: list[str] | tuple | None = None) -> list[dict]:
     q = "SELECT * FROM wx_markets WHERE status=?"
     args: list = [status]
     if tfs:
@@ -446,6 +447,9 @@ def wx_markets_where(status: str, limit: int, tfs: list[str] | None = None, end_
     if coin:
         q += " AND coin=?"
         args.append(coin)
+    if coins:
+        q += f" AND coin IN ({', '.join('?' * len(coins))})"
+        args += list(coins)
     if end_before is not None:
         q += " AND end<?"
         args.append(int(end_before))

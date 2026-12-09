@@ -59,7 +59,7 @@ RAW_KEEP = 20000                    # сырых сделок на кошелё�
 
 state = {"slices": None, "last_score": 0.0, "score_sec": 0.0, "last_pending": 0.0, "processed": 0, "batches": 0,
          "splits": 0, "last_batch": 0.0, "last_error": "", "last_error_ts": 0.0, "profiling": "", "last_house": 0.0,
-         "since_score": 0, "started": time.time()}
+         "since_score": 0, "date_only": 0, "started": time.time()}
 profile_queue: list[str] = []       # 🔬 «разобрать сейчас» из меню и новые ⭐ — вперёд очереди
 _bsize: dict = {}                   # (монета, таймфрейм) → сколько рынков в пачке
 _notify = None
@@ -245,19 +245,30 @@ def parse_market(m: dict, now: float | None = None) -> dict | None:
                 up_idx=up_idx, winner=winner, status="new" if winner is not None else "pending")
 
 
-def expected_slugs(t0: int) -> list[str]:
-    """Слаги рынков 5m/15m/4h и часовых, которые кончаются в [t0, t0 + SLICE)."""
+def window_starts(tf: str, a: int, b: int) -> list[int]:
+    """Начала окон таймфрейма tf, которые кончаются в [a, b). 5m / 15m / 1h — по UTC; 4h — блоки с 0, 4, 8, 12, 16,
+    20 ч по ET; день — с полудня ET до полудня ET (так их называет Polymarket: btc-updown-1d-<начало>)."""
+    step = TF_SEC[tf]
     out = []
-    for coin in coins():
-        for tf in ("5m", "15m", "1h", "4h"):
-            if tf not in tfs():
-                continue
-            step = TF_SEC[tf]
-            e = ((t0 + step - 1) // step) * step
-            while e < t0 + SLICE:
-                out.append(hourly_slug(coin, e - step) if tf == "1h" else f"{coin}-updown-{tf}-{e - step}")
-                e += step
+    if tf in ("5m", "15m", "1h"):
+        e = ((a + step - 1) // step) * step
+        while e < b:
+            out.append(e - step)
+            e += step
+        return out
+    h = (a - step) // 3600 * 3600
+    while h + step < b:
+        d = datetime.fromtimestamp(h, ET)
+        if d.minute == 0 and (d.hour % 4 == 0 if tf == "4h" else d.hour == 12) and a <= h + step:
+            out.append(h)
+        h += 3600
     return out
+
+
+def expected_slugs(t0: int, t1: int | None = None) -> list[str]:
+    """Слаги рынков наших монет и таймфреймов, которые кончаются в [t0, t1) (по умолчанию — кусок 15 мин)."""
+    t1 = t0 + SLICE if t1 is None else t1
+    return [f"{coin}-updown-{tf}-{st}" for coin in coins() for tf in tfs() for st in window_starts(tf, t0, t1)]
 
 
 def _slices() -> dict:
@@ -281,18 +292,22 @@ def next_slice(now: float) -> int | None:
 
 
 async def discover_slice(t0: int, now: float) -> int:
-    """Рынки, кончившиеся в куске [t0, t0 + 15 мин). Свежий кусок (моложе часа) — ещё и не закрытые: их запишем
-    как «без итога» и дождёмся итога перепроверкой."""
-    fresh = now - (t0 + SLICE) < FRESH_SEC
-    rows = await pm_api.closed_markets(t0, t0 + SLICE)
-    if fresh:
-        rows += await pm_api.closed_markets(t0, t0 + SLICE, closed="false")
+    """Рынки, кончившиеся в куске [t0, t0 + 15 мин) — запросом по слагам (одним на кусок). Кусок моложе часа —
+    ещё и не закрытые: запишем «без итога» и дождёмся итога перепроверкой. Кусок возрастом 1–3 ч — один раз
+    сверяем со списком Gamma по дате конца: вдруг какой-то рынок назван не так, как мы ждём (счётчик — в 📡)."""
+    age = now - (t0 + SLICE)
+    fresh = age < FRESH_SEC
+    rows = await pm_api.markets_by("slug", expected_slugs(t0), closed=("true", "false") if fresh else ("true",))
     mk = [x for x in (parse_market(r, now) for r in rows) if x and t0 <= x["end"] < t0 + SLICE + 60]
-    have = {m["slug"] for m in mk}
-    miss = [s for s in expected_slugs(t0) if s not in have]
-    if miss:
-        extra = await pm_api.markets_by("slug", miss, closed=("true", "false") if fresh else ("true",))
-        mk += [x for x in (parse_market(r, now) for r in extra) if x and x["slug"] not in have]
+    if FRESH_SEC <= age < 3 * FRESH_SEC:
+        have = {m["cid"] for m in mk}
+        rows = await pm_api.closed_markets(t0, t0 + SLICE)
+        extra = [x for x in (parse_market(r, now) for r in rows)
+                 if x and x["cid"] not in have and t0 <= x["end"] < t0 + SLICE + 60]
+        if extra:
+            state["date_only"] += len(extra)
+            log.info("🗺 по дате нашлись рынки, которых нет среди слагов: %s", ", ".join(x["slug"] for x in extra[:5]))
+            mk += extra
     added = storage.wx_markets_add(mk, now)
     status = "partial" if fresh else "done"
     storage.wx_slice_set(t0, status, len(mk), now)
@@ -440,10 +455,13 @@ def _batch_cap() -> int:
     return max(1, min(20, int(settings.SCAN_BATCH)))
 
 
-async def process_batch(now: float) -> int:
+async def process_batch(now: float, group: tuple | None = None) -> int:
     """Пачка решённых рынков одной монеты и таймфрейма → итоги кошельков в базу. Не влезла в SCAN_MAX_PAGES
-    страниц — ничего не пишем, пачку уменьшаем и повторяем."""
-    head = storage.wx_markets_where("new", 1, end_before=now - PROCESS_LAG)
+    страниц — ничего не пишем, пачку уменьшаем и повторяем. group — какие монеты берёт этот разборщик (их два:
+    BTC и остальные, чтобы не брать одни и те же рынки)."""
+    if group is not None and not group:
+        return 0
+    head = storage.wx_markets_where("new", 1, end_before=now - PROCESS_LAG, coins=group)
     if not head:
         return 0
     coin, tf = head[0]["coin"], head[0]["tf"]
@@ -515,7 +533,7 @@ def judge(n: int, pnl: float, pnl2: float, cost: float, daily: list[tuple], need
         why = f"доходность {roi:.1f}%"
     elif t < float(settings.SCAN_MIN_T):
         why = f"может быть везением (t {t:.1f})"
-    elif len(act) < 4:
+    elif len(act) < MIN_DAYS:
         why = f"мало дней ({len(act)})"
     elif good < float(settings.SCAN_MIN_GOOD_DAYS):
         why = f"дней в плюсе {good:.0f}%"
@@ -930,6 +948,22 @@ def _strat_line(i: int, s: dict) -> str:
             f"t {s['t']:.1f}, дней в плюсе {s['good_days']:.0f}%")
 
 
+MIN_DAYS = 4                        # меньше 4 дней с входами — «мало дней» (см. judge)
+
+
+def history_days(now: float) -> float:
+    c = storage.wx_counts()
+    return min(days(), (now - c["oldest_done"]) / 86400) if c["oldest_done"] else 0.0
+
+
+def wait_hint(now: float) -> str:
+    back = history_days(now)
+    if back >= MIN_DAYS:
+        return ""
+    return (f"⏳ Пройти отбор можно, когда история будет от {MIN_DAYS} дней (сейчас {back:.1f}): нужен плюс в разные "
+            "дни, а не за одну удачную ночь. Пока догружается история, оценка — каждые 5 мин.")
+
+
 def progress_lines(now: float | None = None) -> list[str]:
     now = time.time() if now is None else now
     c = storage.wx_counts()
@@ -957,6 +991,9 @@ def main_text(now: float | None = None) -> str:
         lines.append(f"Прошли отбор: {n} {plural(n, ST)} (оценка {ago(now - state['last_score'])} назад)")
     else:
         lines.append("Оценка — после первых разобранных рынков")
+    hint = wait_hint(now)
+    if hint:
+        lines.append(hint)
     top = storage.wx_strat_list(limit=3)
     if top:
         lines += ["", "Лучшие:"] + [_strat_line(i, s) for i, s in enumerate(top, 1)]
@@ -977,6 +1014,9 @@ def top_text(tf: str | None, page: int, order: str = "t") -> tuple[str, list[dic
     if not rows:
         near = storage.wx_strat_list(tf, passed_only=False, order="pnl", limit=5)
         txt = head + "\n\nПока никто не прошёл все условия."
+        hint = wait_hint(time.time())
+        if hint:
+            txt += "\n" + hint
         if near:
             txt += "\n\nБлиже всех (что не так):\n" + "\n".join(
                 f"{i}. {short(s['wallet'])} {TF_NAME.get(s['tf'], s['tf'])}: {nmk(s['n'])}, {money(s['pnl'])} — "
@@ -1095,6 +1135,8 @@ def status_text(now: float | None = None) -> str:
         + (f", замедление ×{st['slow']:.1f}" if st["slow"] > 1.05 else "")]
     if st["last_error"]:
         lines.append(f"Последняя ошибка API ({ago(now - st['last_error_ts'])} назад): {st['last_error']}")
+    if state["date_only"]:
+        lines.append(f"🗺 Рынков нашлось только по дате (не по слагу): {state['date_only']} — пришли скрин, поправлю")
     if state["last_error"]:
         lines.append(f"Ошибка сканера ({ago(now - state['last_error_ts'])} назад): {state['last_error']}")
     if state["last_score"]:
@@ -1217,12 +1259,21 @@ async def discover_step(now: float) -> int:
 
 
 async def process_step(now: float) -> int:
-    return await process_batch(now)
+    return await process_batch(now, ("btc",) if "btc" in coins() else ())
+
+
+async def process_step_rest(now: float) -> int:
+    return await process_batch(now, tuple(c for c in coins() if c != "btc"))
+
+
+SCORE_FAST_N = 300                  # пока догружается история — оценка, как только разобрано 300 рынков,
+SCORE_FAST_SEC = 300                # но не чаще раза в 5 мин; потом — раз в SCORE_EVERY_MIN
 
 
 async def score_step(now: float) -> int:
-    due = now - state["last_score"] >= float(settings.SCORE_EVERY_MIN) * 60
-    if due and not (state["last_score"] and state["since_score"] == 0):
+    age, since = now - state["last_score"], state["since_score"]
+    if (not state["last_score"] or (since >= SCORE_FAST_N and age >= SCORE_FAST_SEC)
+            or (since > 0 and age >= float(settings.SCORE_EVERY_MIN) * 60)):
         await run_score(now)
     return 0
 
@@ -1277,7 +1328,8 @@ async def run_forever(notify=None) -> None:
     _notify = notify
     await asyncio.gather(
         _step("рынки", discover_step, idle=30),
-        _step("сделки", process_step, idle=15),
+        _step("сделки BTC", process_step, idle=15),
+        _step("сделки", process_step_rest, idle=15),
         _step("оценка", score_step, idle=60),
         _step("паспорт", profile_step, idle=60, busy=1),
         _step("наблюдение", watch_step, idle=float(settings.WATCH_POLL_SEC)),
