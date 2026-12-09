@@ -1,6 +1,10 @@
 """
 📤 Файлы и итог за сутки.
 
+v8.0 — 🔎 сканер кошельков: кнопка 📤 Файлы шлёт wallets_….zip (send_scan_files), 📄 в карточке кошелька —
+wallet_….zip (send_wallet_file); что в них — README.txt внутри архива. Выгрузка мейкера (build_files) осталась
+для старой базы, из меню её больше не вызывают.
+
 Кнопка 📤 Файлы — всё из базы одним zip (путь окон — за последние 7 дней):
   fills.csv    — тестовые исполнения: цена, объём, очередь перед нами, стакан обеих сторон,
                  цена Chainlink и Binance, страйк, ATR, маркаут через 5 и 30 с, исход и итог;
@@ -28,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import logging
 import os
 import time
@@ -131,3 +136,137 @@ async def daily_loop(notify) -> None:
             storage.prune(settings.KEEP_DAYS, now)
         except Exception as exc:  # noqa: BLE001
             log.warning("Чистка базы: %s", exc)
+
+
+# ------------------------------------------------------------ 🔎 сканер кошельков (v8.0) ----
+
+SCAN_README = """Сканер кошельков — что в архиве (время везде — секунды Unix, UTC; деньги — $):
+strategies.csv — оценка стратегий (кошелёк × таймфрейм) за SCAN_DAYS дней по сделкам тейкером: n — рынков, pnl — итог
+  с комиссией, cost — вложено, roi — %, winrate — % рынков в плюсе, t — проверка на везение, good_days — % дней в
+  плюсе, dd — просадка в % прибыли, pnl_h1 / pnl_h2 — первая и вторая половина, both_share — % рынков с обеими
+  сторонами, sold_share — % рынков, где продавал до конца, passed — прошёл отбор, why — что не так, name — имя.
+passports.csv — паспорта (все сделки кошелька за PROFILE_DAYS дней, и лимитки): tf — главный таймфрейм, maker — %
+  объёма лимитками, up — % входов в Up, t10/t50/t90 — за сколько секунд до конца входит, p10/p50/p90 — цена входа,
+  fav — % входов на фаворита, lead — % входов на ведущую сторону, d* — отрыв цены Binance от страйка в % (плюс —
+  купленная сторона выигрывает), a* — то же в ATR (14 минутных свечей), m60/m300 — ход Binance за 1 и 5 мин до входа
+  (плюс — в сторону покупки), hold — % держит до конца, both — % с обеими сторонами, martingale — ставка после
+  проигрыша / после выигрыша, rule — правило для повтора, full — дочитал ли все сделки.
+entries.csv — входы разобранных кошельков: по рынку первый вход (время, t_left, сторона, цена), вложено, итог,
+  доля лимиток, обе стороны, продавал ли, покупок, обстановка (dist_pct, dist_atr, mom60, mom300).
+trades.csv — сырые сделки ⭐ и разобранных по кнопке: роль (taker / maker), обстановка на покупках.
+wallet_days.csv — итоги по дням (день = Unix-время / 86400), таймфреймам и монетам для прошедших отбор и 300 самых
+  прибыльных из оценки: n, pnl, pnl2 (сумма квадратов — для разброса), cost, wins, fee, fills, both_, sold.
+markets.csv — рынки: монета, таймфрейм, начало и конец окна, какой исход Up (up_idx), кто выиграл (winner), статус
+  разбора, сколько сделок и кошельков, оборот, дочитаны ли сделки до конца.
+watchlist.csv — кого наблюдаем.
+"""
+
+
+def _write_rows(z: zipfile.ZipFile, name: str, header: list, rows) -> int:
+    n = 0
+    with z.open(name, "w", force_zip64=True) as raw:
+        w = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+        cw = csv.writer(w)
+        cw.writerow(header)
+        for row in rows:
+            cw.writerow(row)
+            n += 1
+        w.flush()
+        w.detach()
+    return n
+
+
+PASSPORT_COLS = ("tf", "markets", "all_markets", "pnl", "cost", "winrate", "maker", "up", "t10", "t50", "t90", "p10",
+                 "p50", "p90", "fav", "lead", "ctx", "d10", "d50", "d90", "a10", "a50", "a90", "m60", "m300", "hold",
+                 "both", "buys", "stake", "martingale", "hours", "coins", "by_tf", "tags", "rule", "full", "cut",
+                 "fills", "days")
+
+
+def _cell(v):
+    return json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list, tuple)) else v
+
+
+def _passport_rows(c, wallet: str | None = None):
+    q = "SELECT p.wallet, p.ts, p.data, n.name FROM wx_prof p LEFT JOIN wx_names n ON n.wallet=p.wallet"
+    args: tuple = ()
+    if wallet:
+        q += " WHERE p.wallet=?"
+        args = (wallet,)
+    for r in c.execute(q + " ORDER BY p.ts DESC", args).fetchall():
+        try:
+            d = json.loads(r["data"])
+        except (TypeError, ValueError):
+            d = {}
+        yield [r["wallet"], r["name"], round(float(r["ts"] or 0))] + [_cell(d.get(k)) for k in PASSPORT_COLS]
+
+
+def _stamp(now: float) -> str:
+    return datetime.fromtimestamp(now, stats.tz()).strftime("%Y%m%d-%H%M")
+
+
+def build_scan_files(now: float | None = None) -> list[str]:
+    """📤 сканера: оценка, паспорта, входы, сырые сделки, итоги по дням, рынки — одним zip."""
+    now = time.time() if now is None else now
+    os.makedirs(settings.REPORTS_DIR, exist_ok=True)
+    path = os.path.join(settings.REPORTS_DIR, f"wallets_{_stamp(now)}.zip")
+    c = storage.conn()
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr("README.txt", SCAN_README)
+        _write(z, "strategies.csv", c.execute(
+            "SELECT s.*, n.name FROM wx_strat s LEFT JOIN wx_names n ON n.wallet=s.wallet "
+            "ORDER BY s.passed DESC, s.t DESC"))
+        _write_rows(z, "passports.csv", ["wallet", "name", "ts"] + list(PASSPORT_COLS), _passport_rows(c))
+        _write(z, "entries.csv", c.execute("SELECT * FROM wx_entries ORDER BY wallet, first_ts"))
+        _write(z, "trades.csv", c.execute("SELECT * FROM wx_trades ORDER BY wallet, ts"))
+        _write(z, "wallet_days.csv", c.execute(
+            "SELECT * FROM wx_wd WHERE wallet IN (SELECT wallet FROM wx_strat WHERE passed=1 UNION "
+            "SELECT wallet FROM (SELECT wallet FROM wx_strat ORDER BY pnl DESC LIMIT 300)) ORDER BY wallet, day"))
+        _write(z, "markets.csv", c.execute("SELECT * FROM wx_markets ORDER BY end"))
+        _write(z, "watchlist.csv", c.execute("SELECT * FROM wx_watch ORDER BY added"))
+    return [path]
+
+
+async def send_scan_files(send_document) -> int:
+    paths = await asyncio.get_running_loop().run_in_executor(None, build_scan_files)
+    for i, p in enumerate(paths, 1):
+        cap = "🔎 Сканер кошельков: оценка, паспорта, входы, сделки" + (
+            f" (часть {i}/{len(paths)})" if len(paths) > 1 else "")
+        await send_document(p, cap)
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return len(paths)
+
+
+def build_wallet_file(wallet: str, now: float | None = None) -> str | None:
+    """📄 один кошелёк: паспорт, оценка, входы, сырые сделки, итоги по дням. Нечего выгружать — None."""
+    now = time.time() if now is None else now
+    c = storage.conn()
+    have = sum(c.execute(f"SELECT COUNT(*) FROM {t} WHERE wallet=?", (wallet,)).fetchone()[0]
+               for t in ("wx_entries", "wx_trades", "wx_strat", "wx_wd"))
+    if not have:
+        return None
+    os.makedirs(settings.REPORTS_DIR, exist_ok=True)
+    path = os.path.join(settings.REPORTS_DIR, f"wallet_{wallet[:10]}_{_stamp(now)}.zip")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr("README.txt", SCAN_README)
+        _write_rows(z, "passport.csv", ["wallet", "name", "ts"] + list(PASSPORT_COLS), _passport_rows(c, wallet))
+        _write(z, "strategies.csv", c.execute("SELECT * FROM wx_strat WHERE wallet=? ORDER BY tf", (wallet,)))
+        _write(z, "entries.csv", c.execute("SELECT * FROM wx_entries WHERE wallet=? ORDER BY first_ts", (wallet,)))
+        _write(z, "trades.csv", c.execute("SELECT * FROM wx_trades WHERE wallet=? ORDER BY ts", (wallet,)))
+        _write(z, "wallet_days.csv", c.execute("SELECT * FROM wx_wd WHERE wallet=? ORDER BY day, tf, coin",
+                                               (wallet,)))
+    return path
+
+
+async def send_wallet_file(wallet: str, send_document) -> int:
+    path = await asyncio.get_running_loop().run_in_executor(None, build_wallet_file, wallet)
+    if not path:
+        return 0
+    await send_document(path, f"👛 {wallet}: паспорт, входы, сделки")
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return 1

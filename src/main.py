@@ -1,28 +1,29 @@
 """
-Точка входа 🧪 мейкер-бота (тест без денег).
+Точка входа. v8.0 — 🔎 сканер кошельков: ищет на крипто-рынках Up/Down Polymarket кошельки, которые стабильно
+зарабатывают, разбирает их сделки и наблюдает за выбранными. Ничего не покупает.
 
 Фоновые задачи:
-  - book_stream    — живой стакан Polymarket и лента сделок (WebSocket);
-  - chainlink_feed — цена Chainlink: страйк, исход окна, запасной источник для защиты;
-  - atr_feed       — ATR по 1-минутным свечам Binance (порог защиты);
-  - binance_ws     — быстрая цена Binance для 🛡 защиты от рывков;
-  - maker          — воображаемые заявки вариантов, исполнения, итог окон;
-  - live           — 💰 реальные заявки одного варианта (по умолчанию выключено);
-  - reporting      — итог за сутки сообщением, чистка старого журнала;
-  - speed          — 📶 замер скорости: запрос к бирже, опоздание потоков, задержка цикла;
-  - sports         — 🏟 спорт, шаг 1: поток матчей, рынки идущих игр, их стаканы и сделки (без денег);
-  - Telegram       — меню: 📊 Статистика, 📤 Файлы, ⚙️ Настройки, ⏸ Пауза, 💰, 📶 Скорость.
+  - wallets  — рынки (Gamma) → сделки (Data API) → оценка → 🔬 паспорта → ⭐ наблюдение → сводка, чистка базы;
+  - Telegram — меню: 🏆 Топ, ⭐ Наблюдение, 📡 Сканер, 📋 Критерии, 📤 Файлы, ⏸ Пауза.
+Модули мейкера (maker, live, book_stream, sports, …) остались в папке, но не запускаются.
 """
 from __future__ import annotations
 import asyncio
 import logging
 import time
 
-from src import (atr_feed, binance_ws, book_stream, chainlink_feed, live, maker, race, reporting, runtime_state,
-                 selfcheck, speed, sports, storage, telegram_ui)
+from src import runtime_state, selfcheck, storage, telegram_ui, wallets
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("polymarket-maker-bot")
+logging.getLogger("httpx").setLevel(logging.WARNING)          # иначе каждый запрос к API — строка в логе
+log = logging.getLogger("polymarket-wallet-scanner")
+
+
+async def _check_api() -> None:
+    try:
+        await telegram_ui.notify(await wallets.api_check())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Проверка API: %s", exc)
 
 
 async def main():
@@ -43,24 +44,13 @@ async def main():
             await telegram_ui.notify(text)
         except Exception as exc:  # noqa: BLE001
             log.warning("Стартовое сообщение не ушло: %s", exc)
-        live.set_notifier(telegram_ui.notify)
-        book_stream.add_listener(speed.on_pm_book)          # 📶 замер скорости потоков
-        book_stream.add_trade_listener(speed.on_pm_trade)
-        binance_ws.add_listener(speed.on_binance)
-        binance_ws.add_listener(race.on_spot)                # 🏁 гонка потоков: кто раньше приносит рывок
-        book_stream.add_listener(race.on_pm_book)
-        book_stream.add_trade_listener(sports.on_trade)      # 🏟 сделки на рынках идущих матчей
-        book_stream.add_listener(sports.on_book)             # 🏟 🎯 стакан матчей вокруг смены счёта
-        jobs = [book_stream.run_forever(), chainlink_feed.run_forever(), atr_feed.run_forever(),
-                binance_ws.run_forever(), maker.run_forever(), live.run_forever(),
-                reporting.daily_loop(telegram_ui.notify), speed.loop_probe(), race.run_forever(),
-                sports.run_forever()]
-        tasks = [asyncio.create_task(j) for j in jobs]
+        check = asyncio.create_task(_check_api())                      # 🔌 сразу видно, отвечают ли API
+        task = asyncio.create_task(wallets.run_forever(telegram_ui.notify))
         try:
-            await asyncio.gather(*tasks)
+            await task
         finally:
-            for t in tasks:
-                t.cancel()
+            check.cancel()
+            task.cancel()
             await app.updater.stop()
             await app.stop()
 

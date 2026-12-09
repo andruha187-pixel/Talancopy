@@ -8,6 +8,9 @@
   mk_guard     — срабатывания 🛡 защиты от рывков;
   sp_*         — 🏟 спорт, шаг 1 (v7.2): рынки идущих матчей, снимки стакана, сделки, события счёта,
                  🎯 изменения стакана вокруг смены счёта (sp_ticks).
+  wx_*         — 🔎 сканер кошельков (v8.0): рынки Up/Down и их итог (wx_markets), какие часы просмотрены
+                 (wx_slices), итоги кошельков по дням, таймфреймам и монетам (wx_wd), оценка стратегий (wx_strat),
+                 паспорта (wx_prof) и входы разобранных кошельков (wx_entries), ⭐ наблюдение (wx_watch, wx_trades).
 Без постоянного тома на /app/data база создаётся заново при каждом деплое.
 """
 from __future__ import annotations
@@ -19,6 +22,7 @@ import time
 from config import settings
 
 DB_WAS_NEW = False
+DB_PATH_USED = ""
 _conn: sqlite3.Connection | None = None
 
 SCHEMA = """
@@ -90,6 +94,38 @@ CREATE TABLE IF NOT EXISTS sp_ticks (
     ts REAL, mid TEXT, bid REAL, ask REAL, bsz REAL, asz REAL, server_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_spk_ts ON sp_ticks(ts);
+CREATE TABLE IF NOT EXISTS wx_markets (
+    cid TEXT PRIMARY KEY, slug TEXT, coin TEXT, tf TEXT, start INTEGER, end INTEGER, up_idx INTEGER,
+    winner INTEGER, status TEXT, rows INTEGER, wallets INTEGER, volume REAL, complete INTEGER, ts REAL
+);
+CREATE INDEX IF NOT EXISTS idx_wxm_status ON wx_markets(status, end);
+CREATE INDEX IF NOT EXISTS idx_wxm_end ON wx_markets(end);
+CREATE TABLE IF NOT EXISTS wx_slices (t0 INTEGER PRIMARY KEY, status TEXT, found INTEGER, ts REAL);
+CREATE TABLE IF NOT EXISTS wx_wd (
+    wallet TEXT NOT NULL, day INTEGER NOT NULL, tf TEXT NOT NULL, coin TEXT NOT NULL,
+    n INTEGER, pnl REAL, pnl2 REAL, cost REAL, wins INTEGER, fee REAL, fills INTEGER, both_ INTEGER, sold INTEGER,
+    PRIMARY KEY (wallet, day, tf, coin)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS wx_names (wallet TEXT PRIMARY KEY, name TEXT, pseudonym TEXT, ts REAL);
+CREATE TABLE IF NOT EXISTS wx_strat (
+    wallet TEXT, tf TEXT, n INTEGER, pnl REAL, cost REAL, roi REAL, winrate REAL, t REAL, days INTEGER,
+    good_days REAL, dd REAL, pnl_h1 REAL, pnl_h2 REAL, avg_cost REAL, both_share REAL, sold_share REAL,
+    coins TEXT, passed INTEGER, why TEXT, rank INTEGER, ts REAL, PRIMARY KEY (wallet, tf)
+);
+CREATE TABLE IF NOT EXISTS wx_prof (wallet TEXT PRIMARY KEY, ts REAL, data TEXT);
+CREATE TABLE IF NOT EXISTS wx_entries (
+    wallet TEXT, cid TEXT, slug TEXT, coin TEXT, tf TEXT, start INTEGER, end INTEGER, first_ts INTEGER,
+    t_left REAL, side TEXT, price REAL, cost REAL, pnl REAL, win INTEGER, maker_share REAL, both_ INTEGER,
+    sold INTEGER, buys INTEGER, dist_pct REAL, dist_atr REAL, mom60 REAL, mom300 REAL, PRIMARY KEY (wallet, cid)
+);
+CREATE TABLE IF NOT EXISTS wx_watch (wallet TEXT PRIMARY KEY, added REAL, notify INTEGER DEFAULT 0,
+                                     last_ts INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS wx_trades (
+    wallet TEXT, ts INTEGER, cid TEXT, slug TEXT, coin TEXT, tf TEXT, t_left REAL, outcome TEXT, side TEXT,
+    price REAL, size REAL, role TEXT, tx TEXT, dist_pct REAL, dist_atr REAL, mom60 REAL,
+    UNIQUE (wallet, tx, cid, outcome, side, size, price)
+);
+CREATE INDEX IF NOT EXISTS idx_wxt_ts ON wx_trades(ts);
 """
 
 RACE_FEEDS = ("spot", "spot_bt", "fut", "fut_bt", "cb", "pm")
@@ -108,8 +144,9 @@ ADDED_COLUMNS = {"mk_fills": (("imb", "REAL"), ("bn_mv1", "REAL"), ("bn_mv3", "R
 
 def init_db(path: str | None = None) -> None:
     """Открыть (создать) базу. path — для тестов (":memory:")."""
-    global _conn, DB_WAS_NEW
+    global _conn, DB_WAS_NEW, DB_PATH_USED
     path = path or settings.DB_PATH
+    DB_PATH_USED = path
     if path != ":memory:":
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         DB_WAS_NEW = not os.path.exists(path)
@@ -351,6 +388,245 @@ def sp_event(ts: float, game: str, league: str, status: str, live: bool, ended: 
     conn().execute("INSERT INTO sp_events(ts, game, league, status, live, ended, score, period, elapsed) "
                    "VALUES(?,?,?,?,?,?,?,?,?)", (ts, game, league, status, int(bool(live)), int(bool(ended)), score,
                                                   period, elapsed))
+
+
+# ------------------------------------------------------- 🔎 сканер кошельков ----
+
+WX_MARKET_COLS = ("cid", "slug", "coin", "tf", "start", "end", "up_idx", "winner", "status")
+WX_WD_COLS = ("wallet", "day", "tf", "coin", "n", "pnl", "pnl2", "cost", "wins", "fee", "fills", "both_", "sold")
+WX_STRAT_COLS = ("wallet", "tf", "n", "pnl", "cost", "roi", "winrate", "t", "days", "good_days", "dd", "pnl_h1",
+                 "pnl_h2", "avg_cost", "both_share", "sold_share", "coins", "passed", "why", "rank", "ts")
+WX_ENTRY_COLS = ("wallet", "cid", "slug", "coin", "tf", "start", "end", "first_ts", "t_left", "side", "price", "cost",
+                 "pnl", "win", "maker_share", "both_", "sold", "buys", "dist_pct", "dist_atr", "mom60", "mom300")
+WX_TRADE_COLS = ("wallet", "ts", "cid", "slug", "coin", "tf", "t_left", "outcome", "side", "price", "size", "role",
+                 "tx", "dist_pct", "dist_atr", "mom60")
+
+
+def _tx(fn):
+    """Всё внутри fn(c) — одной транзакцией (или ничего)."""
+    c = conn()
+    c.execute("BEGIN")
+    try:
+        out = fn(c)
+        c.execute("COMMIT")
+        return out
+    except Exception:
+        c.execute("ROLLBACK")
+        raise
+
+
+def wx_markets_add(rows: list[dict], now: float | None = None) -> int:
+    """Новые рынки (уже известные не трогаем). Возвращает, сколько добавилось."""
+    now = time.time() if now is None else now
+    if not rows:
+        return 0
+
+    def go(c):
+        before = c.total_changes
+        c.executemany(f"INSERT OR IGNORE INTO wx_markets({', '.join(WX_MARKET_COLS)}, ts) VALUES "
+                      f"({', '.join('?' * len(WX_MARKET_COLS))}, ?)",
+                      [tuple(r.get(k) for k in WX_MARKET_COLS) + (now,) for r in rows])
+        return c.total_changes - before
+    return _tx(go)
+
+
+def wx_market_resolve(cid: str, winner: int | None, up_idx: int | None = None) -> None:
+    conn().execute("UPDATE wx_markets SET winner=?, up_idx=COALESCE(?, up_idx), "
+                   "status=CASE WHEN status='pending' AND ? IS NOT NULL THEN 'new' ELSE status END WHERE cid=?",
+                   (winner, up_idx, winner, cid))
+
+
+def wx_markets_where(status: str, limit: int, tfs: list[str] | None = None, end_before: float | None = None,
+                     oldest_first: bool = False, coin: str | None = None) -> list[dict]:
+    q = "SELECT * FROM wx_markets WHERE status=?"
+    args: list = [status]
+    if tfs:
+        q += f" AND tf IN ({', '.join('?' * len(tfs))})"
+        args += list(tfs)
+    if coin:
+        q += " AND coin=?"
+        args.append(coin)
+    if end_before is not None:
+        q += " AND end<?"
+        args.append(int(end_before))
+    q += f" ORDER BY end {'ASC' if oldest_first else 'DESC'} LIMIT ?"
+    args.append(int(limit))
+    return [dict(r) for r in conn().execute(q, args).fetchall()]
+
+
+def wx_market_get(cid: str) -> dict | None:
+    r = conn().execute("SELECT * FROM wx_markets WHERE cid=?", (cid,)).fetchone()
+    return dict(r) if r else None
+
+
+def wx_commit_batch(done: list[tuple], wd_rows: list[tuple], names: list[tuple], now: float | None = None) -> None:
+    """Разобранные рынки + итоги кошельков + имена — одной транзакцией (иначе при сбое итоги задвоятся).
+    done: (cid, строк, кошельков, оборот $, дочитали ли до конца); wd_rows — в порядке WX_WD_COLS."""
+    now = time.time() if now is None else now
+
+    def go(c):
+        c.executemany(
+            f"INSERT INTO wx_wd({', '.join(WX_WD_COLS)}) VALUES ({', '.join('?' * len(WX_WD_COLS))}) "
+            "ON CONFLICT(wallet, day, tf, coin) DO UPDATE SET n=n+excluded.n, pnl=pnl+excluded.pnl, "
+            "pnl2=pnl2+excluded.pnl2, cost=cost+excluded.cost, wins=wins+excluded.wins, fee=fee+excluded.fee, "
+            "fills=fills+excluded.fills, both_=both_+excluded.both_, sold=sold+excluded.sold", wd_rows)
+        c.executemany("INSERT INTO wx_names(wallet, name, pseudonym, ts) VALUES (?,?,?,?) ON CONFLICT(wallet) DO "
+                      "UPDATE SET name=excluded.name, pseudonym=excluded.pseudonym, ts=excluded.ts",
+                      [(w, n, p, now) for w, n, p in names])
+        c.executemany("UPDATE wx_markets SET status='done', rows=?, wallets=?, volume=?, complete=?, ts=? "
+                      "WHERE cid=?", [(r, w, v, int(bool(full)), now, cid) for cid, r, w, v, full in done])
+    _tx(go)
+
+
+def wx_slice_get(t0: int) -> dict | None:
+    r = conn().execute("SELECT * FROM wx_slices WHERE t0=?", (int(t0),)).fetchone()
+    return dict(r) if r else None
+
+
+def wx_slice_set(t0: int, status: str, found: int, now: float | None = None) -> None:
+    conn().execute("INSERT INTO wx_slices(t0, status, found, ts) VALUES (?,?,?,?) ON CONFLICT(t0) DO UPDATE SET "
+                   "status=excluded.status, found=excluded.found, ts=excluded.ts",
+                   (int(t0), status, int(found), time.time() if now is None else now))
+
+
+def wx_strat_replace(rows: list[dict]) -> None:
+    def go(c):
+        c.execute("DELETE FROM wx_strat")
+        c.executemany(f"INSERT INTO wx_strat({', '.join(WX_STRAT_COLS)}) VALUES ({', '.join('?' * len(WX_STRAT_COLS))})",
+                      [tuple(r.get(k) for k in WX_STRAT_COLS) for r in rows])
+    _tx(go)
+
+
+def wx_strat_list(tf: str | None = None, passed_only: bool = True, order: str = "t", limit: int = 10,
+                  offset: int = 0) -> list[dict]:
+    q = "SELECT * FROM wx_strat WHERE 1=1"
+    args: list = []
+    if tf:
+        q += " AND tf=?"
+        args.append(tf)
+    if passed_only:
+        q += " AND passed=1"
+    q += " ORDER BY " + ("pnl DESC" if order == "pnl" else "t DESC, pnl DESC") + " LIMIT ? OFFSET ?"
+    args += [int(limit), int(offset)]
+    return [dict(r) for r in conn().execute(q, args).fetchall()]
+
+
+def wx_strat_count(tf: str | None = None, passed_only: bool = True) -> int:
+    q = "SELECT COUNT(*) FROM wx_strat WHERE 1=1"
+    args: list = []
+    if tf:
+        q += " AND tf=?"
+        args.append(tf)
+    if passed_only:
+        q += " AND passed=1"
+    return int(conn().execute(q, args).fetchone()[0])
+
+
+def wx_strat_for(wallet: str) -> list[dict]:
+    return [dict(r) for r in conn().execute("SELECT * FROM wx_strat WHERE wallet=? ORDER BY n DESC",
+                                            (wallet,)).fetchall()]
+
+
+def wx_name(wallet: str) -> str:
+    r = conn().execute("SELECT name, pseudonym FROM wx_names WHERE wallet=?", (wallet,)).fetchone()
+    if not r:
+        return ""
+    return (r["name"] or r["pseudonym"] or "").strip()
+
+
+def wx_prof_set(wallet: str, data: dict, entries: list[dict], now: float | None = None) -> None:
+    now = time.time() if now is None else now
+
+    def go(c):
+        c.execute("INSERT INTO wx_prof(wallet, ts, data) VALUES (?,?,?) ON CONFLICT(wallet) DO UPDATE SET "
+                  "ts=excluded.ts, data=excluded.data", (wallet, now, json.dumps(data, ensure_ascii=False)))
+        c.execute("DELETE FROM wx_entries WHERE wallet=?", (wallet,))
+        c.executemany(f"INSERT OR REPLACE INTO wx_entries({', '.join(WX_ENTRY_COLS)}) VALUES "
+                      f"({', '.join('?' * len(WX_ENTRY_COLS))})",
+                      [tuple(e.get(k) for k in WX_ENTRY_COLS) for e in entries])
+    _tx(go)
+
+
+def wx_prof_get(wallet: str) -> dict | None:
+    r = conn().execute("SELECT ts, data FROM wx_prof WHERE wallet=?", (wallet,)).fetchone()
+    if not r:
+        return None
+    try:
+        d = json.loads(r["data"])
+    except ValueError:
+        return None
+    d["_ts"] = r["ts"]
+    return d
+
+
+def wx_watch_list() -> list[dict]:
+    return [dict(r) for r in conn().execute("SELECT * FROM wx_watch ORDER BY added").fetchall()]
+
+
+def wx_watch_add(wallet: str, now: float | None = None) -> None:
+    conn().execute("INSERT OR IGNORE INTO wx_watch(wallet, added, notify, last_ts) VALUES (?,?,0,0)",
+                   (wallet, time.time() if now is None else now))
+
+
+def wx_watch_remove(wallet: str) -> None:
+    conn().execute("DELETE FROM wx_watch WHERE wallet=?", (wallet,))
+
+
+def wx_watch_update(wallet: str, **fields) -> None:
+    if fields:
+        sets = ", ".join(f"{k}=?" for k in fields)
+        conn().execute(f"UPDATE wx_watch SET {sets} WHERE wallet=?", tuple(fields.values()) + (wallet,))
+
+
+def wx_trades_add(rows: list[dict]) -> int:
+    if not rows:
+        return 0
+
+    def go(c):
+        before = c.total_changes
+        c.executemany(f"INSERT OR IGNORE INTO wx_trades({', '.join(WX_TRADE_COLS)}) VALUES "
+                      f"({', '.join('?' * len(WX_TRADE_COLS))})", [tuple(r.get(k) for k in WX_TRADE_COLS) for r in rows])
+        return c.total_changes - before
+    return _tx(go)
+
+
+def wx_trades_for(wallet: str, limit: int = 10) -> list[dict]:
+    return [dict(r) for r in conn().execute("SELECT * FROM wx_trades WHERE wallet=? ORDER BY ts DESC LIMIT ?",
+                                            (wallet, int(limit))).fetchall()]
+
+
+def wx_seen_cids(wallet: str, cids: list[str]) -> set:
+    """В каких из этих рынков у кошелька уже есть записанные сделки (⭐: новый ли это вход)."""
+    out: set = set()
+    cids = list(cids)
+    for i in range(0, len(cids), 500):
+        part = cids[i:i + 500]
+        out |= {r[0] for r in conn().execute(
+            f"SELECT DISTINCT cid FROM wx_trades WHERE wallet=? AND cid IN ({', '.join('?' * len(part))})",
+            [wallet] + part).fetchall()}
+    return out
+
+
+def wx_counts() -> dict:
+    c = conn()
+    out = {"by": {}}
+    for r in c.execute("SELECT tf, status, COUNT(*) n, MIN(end) e0 FROM wx_markets GROUP BY tf, status").fetchall():
+        out["by"].setdefault(r["tf"], {})[r["status"]] = (int(r["n"]), r["e0"])
+    out["wallets"] = int(c.execute("SELECT COUNT(*) FROM wx_names").fetchone()[0])
+    r = c.execute("SELECT MIN(end) FROM wx_markets WHERE status='done'").fetchone()
+    out["oldest_done"] = r[0] if r else None
+    return out
+
+
+def wx_prune(keep_days: int, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    edge = int(now - keep_days * 86400)
+    c = conn()
+    c.execute("DELETE FROM wx_wd WHERE day<?", (edge // 86400,))
+    c.execute("DELETE FROM wx_markets WHERE end<?", (edge,))
+    c.execute("DELETE FROM wx_slices WHERE t0<?", (edge,))
+    c.execute("DELETE FROM wx_trades WHERE ts<?", (edge,))
+    c.execute("DELETE FROM wx_entries WHERE end<?", (edge,))
 
 
 def table_rows(table: str, since_ts: float = 0.0) -> tuple[list[str], list[tuple]]:
