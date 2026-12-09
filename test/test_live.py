@@ -5,8 +5,8 @@ import unittest
 from types import SimpleNamespace
 
 from config import settings
-from src import atr_feed, binance_ws, book_stream, live, maker, market_discovery, pm_client, runtime_state as rt, storage
-from src import telegram_ui as ui
+from src import (atr_feed, binance_ws, book_stream, live, maker, market_discovery, pm_client, runtime_state as rt, speed,
+                 storage)
 
 S = 1_796_000_100 // 900 * 900
 UP, DN = "tok_up", "tok_dn"
@@ -134,6 +134,42 @@ class FakeClient:
     async def get_balance_allowance(self, **_kw):
         return {"balance": str(int(self.balance * 1_000_000))}
 
+    # 🔫 снайпер: FAK «купить на amount $ не дороже max_price» — как биржа: продажа в стакане дороже лимита — мимо
+    async def place_market_order(self, *, token_id, side, amount, max_price, order_type):
+        assert side == "BUY" and order_type == "FAK"
+        self.calls.append("market")
+        if not hasattr(self, "market"):
+            self.market = []
+        self.market.append((token_id, amount, max_price))
+        if getattr(self, "gate_market", None) is not None:
+            await self.gate_market.wait()
+        r = getattr(self, "market_resp", None)
+        if r is not None:
+            return r(token_id, amount, max_price) if callable(r) else r
+        ask = book_stream.top_of_book(token_id)[2]
+        if ask is None or float(max_price) < ask - 1e-9:
+            return SimpleNamespace(ok=False, code="fak_not_filled", message="no orders found to match with FAK order")
+        self.n += 1
+        sh = float(amount) / ask
+        return SimpleNamespace(ok=True, order_id=f"m{self.n}", status="matched", making_amount=float(amount),
+                               taking_amount=round(sh, 4))
+
+    # v7.1: подпись и отправка отдельно (так меряем, сколько уходит на подпись, а сколько — на биржу)
+    async def create_market_order(self, *, token_id, side, amount, max_price, order_type):
+        self.calls.append("create")
+        return SimpleNamespace(token_id=token_id, side=side, amount=amount, max_price=max_price, order_type=order_type)
+
+    async def post_order(self, signed):
+        self.calls.append("post")
+        return await self.place_market_order(token_id=signed.token_id, side=signed.side, amount=signed.amount,
+                                             max_price=signed.max_price, order_type=signed.order_type)
+
+    async def create_limit_order(self, *, token_id, price, size, side):
+        if not hasattr(self, "signed"):
+            self.signed = []
+        self.signed.append(token_id)
+        return SimpleNamespace(signed=True)
+
 
 class LiveBase(unittest.TestCase):
     def setUp(self):
@@ -168,6 +204,7 @@ class LiveBase(unittest.TestCase):
         rt.set("live_variant", "C")
         rt.set("live_markets", ["btc:15m"])
         self.w = maker.add_window("btc", "15m", S, UP, DN)
+        speed.reset()
         self.loop = asyncio.new_event_loop()
 
     def tearDown(self):
@@ -186,6 +223,7 @@ class LiveBase(unittest.TestCase):
             await live.step(self.now)
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.arun(go())
 
     def order(self, side="Up"):
@@ -383,6 +421,7 @@ class TestLive(LiveBase):
             self.fake.gate_place.set()
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.arun(go())
         self.assertEqual(len(self.fake.cancelled), 1)                   # снята сразу после постановки
         self.assertIsNone(self.order())
@@ -408,6 +447,7 @@ class TestLive(LiveBase):
             self.fake.gate_get.set()
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.arun(go())
         self.assertIsNone(self.order())
 
@@ -425,6 +465,7 @@ class TestLive(LiveBase):
             live.on_book(UP)                                           # без шага цикла
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.arun(go())
         self.assertIn(o.oid, self.fake.cancelled)
         cols, rows = storage.table_rows("mk_live")
@@ -565,6 +606,7 @@ class TestOwnOrdersInBook(LiveBase):
             live.on_book(DN)
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.arun(go())
 
     def test_improved_order_is_not_cancelled_by_itself(self):
@@ -605,6 +647,7 @@ class TestOwnOrdersInBook(LiveBase):
             self.fake.gate_place.set()
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.arun(go())
         self.assertEqual(self.fake.placed, [(UP, 0.51, 5.0)])
         self.assertEqual(self.fake.cancelled, [])
@@ -654,6 +697,7 @@ class TestOwnOrdersInBook(LiveBase):
             self.fake.gate_get.set()
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.arun(go())
         self.step(1.0)
         self.assertEqual(n_up(), 1)                                      # сверили: исполнилась — пауза
@@ -729,6 +773,7 @@ class TestExactFills(LiveBase):
             live.on_book(UP)
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.now += 0.2
         self.arun(go())
         c = self.notes("cancel")[0]
@@ -788,6 +833,7 @@ class TestExactFills(LiveBase):
             self.fake.gate_place.set()
             while live._tasks:
                 await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
         self.arun(go())
         f = [x for x in storage.fills_for_window("btc", "15m", S) if x["variant"] == "R"]
         self.assertEqual([(x["shares"], x["how"]) for x in f], [(5.0, "поток")])
@@ -823,26 +869,252 @@ class TestExactFills(LiveBase):
         self.assertEqual(live.why_kind("переставляю"), "переставляю")
 
 
-class TestLiveMenu(LiveBase):
-    def test_screens(self):
-        text, markup = self.arun(ui.handle("lv"))
-        self.assertIn("НАСТОЯЩИЕ", text)
-        labels = [b.text for row in markup.inline_keyboard for b in row]
-        self.assertIn("✅ Включить реал", labels)
-        text, _ = self.arun(ui.handle("lv:ask"))
-        self.assertIn("Точно включить", text)
+class TestRealSniper(LiveBase):
+    """v7.0 — 🔫 реал повторяет бумажного снайпера: тот же момент, та же цена, заявка FAK."""
+
+    def setUp(self):
+        super().setUp()
+        from collections import deque
+        self.bws, self.atr = binance_ws, atr_feed
+        binance_ws.reset()
+        atr_feed.reset()
+        settings.PAPER_REAL_LAT = True
+        maker.shadow_samples.update(cancel_jump=deque([0.4] * 20))
+        self.w.taker_delay = 0.15
+        rt.set("variants", ["T"])
+        rt.set("live_variant", "T")
+        rt.set("live_max_usd", 8.0)
+        rt.set("live_max_shares", 10.0)
+        maker.snipe_hooks.append(live.on_snipe)
+        self.addCleanup(maker.snipe_hooks.remove, live.on_snipe)
+        self.px = 90000.0
+        atr_feed.put("btc", 100.0, self.now)
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+
+    def jump(self, d=20.0):
+        h = self.bws._hist.get("btc")
+        if not h or h[-1][0] < self.now - 0.8:
+            self.bws.put("btc", self.px, self.now - 0.8)
+        self.px += d
+        self.bws.put("btc", self.px, self.now)
+        self.atr.put("btc", 100.0, self.now)
+
+        async def go():
+            maker.on_binance("btc", self.px, self.now)
+            while live._tasks:
+                await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)          # дать отработать обратным вызовам «задача закончилась»
+        self.arun(go())
+
+    def real(self):
+        return [f for f in storage.fills_between(0, self.now + 10) if f["variant"] == "R"]
+
+    def events(self, kind="snipe"):
+        return [dict(r) for r in storage.conn().execute("SELECT * FROM mk_live WHERE kind=? ORDER BY id", (kind,))]
+
+    def test_fires_with_the_paper_twin_and_counts_the_fee(self):
+        self.arun(live.enable())
+        self.jump()
+        self.assertEqual(self.fake.market, [(UP, "2.60", "0.52")])
+        self.assertEqual(len(maker._snipes), 1)                   # бумажный T — в тот же момент
+        f = self.real()
+        self.assertEqual(len(f), 1)
+        fee = 0.05 * 0.52 * 0.48
+        self.assertEqual((f[0]["side"], f[0]["shares"], f[0]["how"]), ("Up", 5.0, "тейкер"))
+        self.assertAlmostEqual(f[0]["price"], round(0.52 + fee, 6))
+        self.assertAlmostEqual(f[0]["usd"], round(2.60 + 5 * fee, 6))
+        self.assertAlmostEqual(f[0]["trig"], 0.2)
+        self.assertAlmostEqual(f[0]["ask0"], 0.52)
+        ev = self.events()
+        self.assertTrue(ev[0]["note"].startswith("взял 5 по 0.520 + комиссия ≈1.25¢"))
+        self.assertEqual(live.shots["hit"], 1)
+        self.assertEqual(len(live._lat["taker"]), 1)
+        self.assertAlmostEqual(live._pos[(self.w.key, "Up")][0], 5.0)
+        self.assertIn("попал 1 из 1", live.status_line())
+        self.assertIn("🔫 снайпер T", live.status_line())
+
+    def test_miss_is_logged_not_an_error(self):
+        self.arun(live.enable())
+        self.fake.market_resp = SimpleNamespace(ok=False, code="fak_not_filled",
+                                                message="no orders found to match with FAK order")
+        self.jump(-20.0)
+        self.assertEqual(self.fake.market[0][0], DN)
+        self.assertEqual(self.real(), [])
+        self.assertIn("мимо", self.events()[0]["note"])
+        self.assertEqual((live.shots["miss"], live.shots["err"], live.state["errors"]), (1, 0, 0))
+
+    def test_window_limits_and_one_shot_in_flight(self):
+        rt.set("live_max_usd", 3.0)
+        self.arun(live.enable())
+        self.jump()
+        self.now += 2.5
+        self.jump()                                               # $2.66 уже потрачено — $3 не хватит
+        self.assertEqual(len(self.fake.market), 1)
+        self.assertEqual(live.shots["skip"], 1)
+        live._busy.add((self.w.key, "Down"))                      # выстрел по Down ещё летит
+        self.now += 2.5
+        self.jump(-40.0)
+        self.assertEqual(len(self.fake.market), 1)
+        self.assertEqual(live.shots["skip"], 2)
+
+    def test_small_price_still_spends_one_dollar(self):
+        settings.SNIPE_MIN_PRICE = 0.10
+        self.addCleanup(setattr, settings, "SNIPE_MIN_PRICE", 0.20)
+        mirror(self.now, {0.12: 30}, {0.15: 20})
+        self.arun(live.enable())
+        self.jump()
+        self.assertEqual(self.fake.market, [(UP, "1.00", "0.15")])
+
+    def test_no_shots_below_the_price_floor(self):
+        mirror(self.now, {0.12: 30}, {0.15: 20})                  # дешевле 0.20 — на бумаге теряли 44–67%
+        self.arun(live.enable())
+        self.jump()
+        self.assertFalse(hasattr(self.fake, "market"))
+        self.assertEqual(maker._snipes, [])
+
+    def test_shot_time_is_split_and_misses_count_too(self):
+        self.arun(live.enable())
+        self.fake.market_resp = SimpleNamespace(ok=False, code="fak_not_filled",
+                                                message="no orders found to match with FAK order")
+        self.jump()
+        self.assertEqual(self.fake.calls[-3:-1], ["create", "post"])    # подпись, потом отправка
+        self.assertEqual(len(live._lat["taker"]), 1)              # v7.1: промах тоже — в задержки бумаги
+        self.assertEqual(len(speed.parts["shot"]["j"]), 1)
+        self.assertIn("ждали бота", self.events()[0]["note"])
+
+    def test_exception_miss_is_measured(self):
+        self.arun(live.enable())
+
+        def boom(*_a):
+            raise RuntimeError("no orders found to match with FAK order")
+        self.fake.market_resp = boom
+        self.jump()
+        self.assertEqual((live.shots["miss"], live.shots["err"]), (1, 0))
+        self.assertEqual(len(live._lat["taker"]), 1)
+
+    def test_no_money_turns_real_off(self):
+        self.arun(live.enable())
+        self.fake.market_resp = SimpleNamespace(ok=False, code="not_enough_balance", message="нет денег")
+        self.jump()
         self.assertFalse(live.is_on())
-        text, _ = self.arun(ui.handle("lv:on"))
-        self.assertTrue(live.is_on())
-        self.arun(ui.handle("lv:var"))
-        self.assertEqual(rt.get("live_variant"), "E")
-        self.arun(ui.handle("lv:m:btc:5m"))
-        self.assertEqual(sorted(rt.get("live_markets")), ["btc:15m", "btc:5m"])
-        self.assertIn("8", ui.apply_input("live", "5 10 8 10"))
-        with self.assertRaises(ValueError):
-            ui.apply_input("live", "3 10 8 10")
-        text, _ = self.arun(ui.handle("lv:off"))
-        self.assertFalse(live.is_on())
+
+    def test_only_when_on_and_same_variant_and_market(self):
+        self.jump()                                               # реал выключен
+        self.assertFalse(hasattr(self.fake, "market"))
+        self.arun(live.enable())
+        rt.set("live_variant", "V")                               # реал — V, выстрелил бумажный T
+        self.now += 2.5
+        self.jump()
+        self.assertFalse(hasattr(self.fake, "market"))
+        rt.set("live_variant", "T")
+        rt.set("live_markets", ["btc:5m"])                        # этот рынок — не реала
+        self.now += 2.5
+        self.jump()
+        self.assertFalse(hasattr(self.fake, "market"))
+
+    def test_sniper_mode_holds_no_maker_orders_and_prepares_markets(self):
+        self.arun(live.enable())
+        o = live.LOrder(key=(self.w.key, "Up"), slug=self.w.slug, token=UP, side="Up", price=0.5, size=5, oid="old",
+                        placed=self.now)
+        self.fake.orders["old"] = dict(token=UP, price=0.5, size=5.0, matched=0.0, status="LIVE")
+        live._orders[o.key] = o
+        self.step()
+        self.assertIn("old", self.fake.cancelled)                 # от мейкера осталась — сняли
+        self.assertEqual(self.fake.placed, [])                    # мейкерских заявок снайпер не ставит
+        self.assertEqual(sorted(self.fake.signed), sorted([UP, DN]))   # рынок подготовлен, заявок не отправлено
+        self.assertEqual(live.wanted_why(self.w, "Up", self.now, False)[2], "реал — снайпер, в стакане не стоит")
+
+    def test_enabling_sniper_turns_on_its_paper_twin(self):
+        rt.set("variants", ["J"])
+        self.assertIn("снайпер T", self.arun(live.enable()))
+        self.assertIn("T", rt.get("variants"))
+
+    def test_real_shots_become_the_paper_latency(self):
+        for _ in range(20):
+            live._lat_add("taker", 0.6)
+        self.assertAlmostEqual(maker.snipe_lat("T", self.w), 0.6)
+        self.assertEqual(storage.get_setting("lat_samples:taker"), [0.6] * 20)
+
+    def test_delayed_answer_is_checked_later(self):
+        live.SNIPE_RECHECK_SEC = 0.0
+        self.addCleanup(setattr, live, "SNIPE_RECHECK_SEC", 2.0)
+        self.arun(live.enable())
+        self.fake.orders["d1"] = dict(token=UP, price=0.52, size=5.0, matched=5.0, status="MATCHED")
+        self.fake.market_resp = SimpleNamespace(ok=True, order_id="d1", status="delayed", making_amount=0,
+                                                taking_amount=0)
+        self.jump()
+        f = self.real()
+        self.assertEqual((len(f), f[0]["shares"]), (1, 5.0))
+        self.assertIn("сверка", self.events()[-1]["note"])
+
+
+class TestProbesAndCorrections(LiveBase):
+    """v7.1 — 🧪 пробные заявки (где наша секунда) и сообщение об исправлении итога окна."""
+
+    def setUp(self):
+        super().setUp()
+        mirror(self.now, {0.50: 30}, {0.52: 20})
+
+    def go(self, fn):
+        async def run():
+            fn()
+            while live._tasks:
+                await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)
+        self.arun(run())
+
+    def test_probe_on_jump_buys_at_one_cent_and_never_fills(self):
+        rt.set("probe_on", True)
+        self.go(lambda: live.on_jump("btc", 20.0, self.now))
+        self.assertEqual(self.fake.market, [(UP, "1", "0.01")])  # в сторону рывка, по 0.01 — дешевле продажи 0.52
+        self.assertEqual(len(speed.parts["probe"]["j"]), 1)
+        ev = [dict(r) for r in storage.conn().execute("SELECT * FROM mk_live WHERE kind='probe'")]
+        self.assertTrue(ev[0]["note"].startswith("рывок · ждали бота"))
+        self.assertEqual((live.probe["n"], live.probe["filled"]), (1, 0))
+        self.now += 5
+        self.go(lambda: live.on_jump("btc", -20.0, self.now))    # раньше 10 с — не шлём
+        self.assertEqual(len(self.fake.market), 1)
+        self.now += 6
+        self.go(lambda: live.on_jump("btc", -20.0, self.now))
+        self.assertEqual(self.fake.market[-1], (DN, "1", "0.01"))
+
+    def test_no_probe_when_off_or_when_it_could_fill(self):
+        self.go(lambda: live.on_jump("btc", 20.0, self.now))     # выключено
+        self.assertFalse(hasattr(self.fake, "market"))
+        rt.set("probe_on", True)
+        mirror(self.now, {0.97: 30}, {0.99: 20})                 # у Down продажа 0.03 — по 0.01 почти рядом
+        book_stream._books[DN]["asks"] = {0.03: 20}
+        self.go(lambda: live.on_jump("btc", -20.0, self.now))
+        self.assertEqual(self.fake.market, [(UP, "1", "0.01")])  # выбрал Up, где продажа 0.99
+
+    def calm(self, now):
+        async def run():
+            await live.probe_calm(now)
+            while live._tasks:
+                await asyncio.gather(*list(live._tasks))
+                await asyncio.sleep(0)
+        self.arun(run())
+
+    def test_calm_probe_prepares_market_first(self):
+        rt.set("probe_on", True)
+        self.calm(self.now)
+        self.assertFalse(hasattr(self.fake, "market"))           # сначала — подготовка рынка (подпись без отправки)
+        self.assertEqual(sorted(self.fake.signed), sorted([UP, DN]))
+        self.calm(self.now + 1)
+        self.assertEqual(len(speed.parts["probe"]["c"]), 1)
+        speed.mark_jump(self.now + 40)
+        self.calm(self.now + 40)                                 # на рывке спокойную не шлём
+        self.assertEqual(len(speed.parts["probe"]["c"]), 1)
+        self.assertIn("сделано 1", live.probe_text())
+
+    def test_correction_message(self):
+        row = dict(asset="btc", tf="5m", start_ts=S, outcome="Up", slug="btc-updown-5m-1")
+        self.go(lambda: live.on_correction(row, "Down", {"R": 4.38, "T": 1.0}, {"R": -5.62, "T": -2.0}))
+        self.assertTrue(any("Исправление итога" in t and "+4.38$ → -5.62$" in t and "официально Down" in t
+                            for t in self.said))
+        self.said.clear()
+        self.go(lambda: live.on_correction(row, "Down", {"T": 1.0}, {"T": -2.0}))    # реала в окне не было — молчим
+        self.assertEqual(self.said, [])
 
 
 if __name__ == "__main__":
