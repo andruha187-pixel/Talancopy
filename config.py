@@ -205,5 +205,44 @@ class Settings:
     # Сколько дней хранить путь окон и журнал снятий защитой (исполнения и итоги окон — всегда)
     KEEP_DAYS: int = _get_int("KEEP_DAYS", 14)
 
+    # --- 🔎 Сканер кошельков (v8.0): кто стабильно зарабатывает на крипте Up/Down ---
+    DATA_API_HOST: str = os.getenv("DATA_API_HOST", "https://data-api.polymarket.com")
+    # Какие монеты и таймфреймы смотреть (часовые и дневные — у Polymarket не по всем монетам)
+    SCAN_COINS: str = os.getenv("SCAN_COINS", "btc,eth,sol,xrp,doge,hype,bnb")
+    SCAN_TFS: str = os.getenv("SCAN_TFS", "5m,15m,1h,4h,1d")
+    # Сколько дней истории оцениваем (и сколько догружаем назад после запуска)
+    SCAN_DAYS: int = _get_int("SCAN_DAYS", 30)
+    # Сделки меньше этой суммы ($) не берём — пыль от мелких кошельков
+    SCAN_MIN_FILL_USD: float = _get_float("SCAN_MIN_FILL_USD", 1.0)
+    # Запросов в секунду: Data API (сделки) и Gamma (рынки); на 429 бот сам ждёт и замедляется. Предел Polymarket —
+    # 20/с на сделки и 30/с на рынки; держим ниже: на том же сервере торговые боты, им нужна скорость
+    SCAN_RPS: float = _get_float("SCAN_RPS", 5.0)
+    GAMMA_RPS: float = _get_float("GAMMA_RPS", 4.0)
+    # Рынков в одном запросе сделок (максимум Data API — 20) и предел страниц на запрос
+    SCAN_BATCH: int = _get_int("SCAN_BATCH", 20)
+    SCAN_MAX_PAGES: int = _get_int("SCAN_MAX_PAGES", 300)
+    # Отбор «прибыльной стратегии» (кошелёк × таймфрейм) за SCAN_DAYS дней:
+    #   рынков не меньше SCAN_NEED по таймфрейму, вложено от SCAN_MIN_COST $, прибыль от SCAN_MIN_ROI % к вложенному,
+    #   проверка на везение t ≥ SCAN_MIN_T (средняя прибыль на рынок / её разброс × √N), дней в плюсе от
+    #   SCAN_MIN_GOOD_DAYS %, просадка не больше SCAN_MAX_DD % прибыли; плюс и в первой, и во второй половине
+    SCAN_NEED: str = os.getenv("SCAN_NEED", "5m:100,15m:60,1h:40,4h:20,1d:10")
+    SCAN_MIN_COST: float = _get_float("SCAN_MIN_COST", 1000.0)
+    SCAN_MIN_ROI: float = _get_float("SCAN_MIN_ROI", 2.0)
+    SCAN_MIN_T: float = _get_float("SCAN_MIN_T", 3.0)
+    SCAN_MIN_GOOD_DAYS: float = _get_float("SCAN_MIN_GOOD_DAYS", 60.0)
+    SCAN_MAX_DD: float = _get_float("SCAN_MAX_DD", 50.0)
+    SCORE_EVERY_MIN: float = _get_float("SCORE_EVERY_MIN", 30.0)
+    # 🔬 Паспорт стратегии: лучшим SCAN_PROFILE_TOP и всем ⭐ — все их сделки за PROFILE_DAYS дней (и мейкерские)
+    SCAN_PROFILE_TOP: int = _get_int("SCAN_PROFILE_TOP", 15)
+    PROFILE_DAYS: int = _get_int("PROFILE_DAYS", 7)
+    PROFILE_EVERY_H: float = _get_float("PROFILE_EVERY_H", 12.0)
+    PROFILE_MAX_PAGES: int = _get_int("PROFILE_MAX_PAGES", 60)
+    # ⭐ Наблюдение: как часто проверять сделки выбранных кошельков, сколько кошельков максимум
+    WATCH_POLL_SEC: float = _get_float("WATCH_POLL_SEC", 60.0)
+    WATCH_MAX: int = _get_int("WATCH_MAX", 20)
+    # Отчёт с топом — раз в N часов (0 — не присылать); сколько дней хранить итоги сканера
+    SCAN_REPORT_EVERY_H: float = _get_float("SCAN_REPORT_EVERY_H", 4.0)
+    SCAN_KEEP_DAYS: int = _get_int("SCAN_KEEP_DAYS", 40)
+
 
 settings = Settings()
