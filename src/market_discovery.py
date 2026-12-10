@@ -14,22 +14,6 @@ import httpx
 from config import settings
 
 
-# slug -> condition id (нужен, чтобы погасить выигрыш)
-condition_ids: dict[str, str] = {}
-# slug -> задержка тейкера, мс (поле рынка takerDelayMs): на части рынков Up/Down заявку, которая сразу исполнится,
-# биржа держит 150–250 мс и только потом сводит со стаканом — за это время мейкеры успевают снять старые цены
-taker_delay_ms: dict[str, float] = {}
-
-
-def _taker_delay(event: dict) -> float | None:
-    market = event["markets"][0] if "markets" in event and event["markets"] else event
-    v = market.get("takerDelayMs")
-    try:
-        return None if v is None else max(0.0, float(v))
-    except (TypeError, ValueError):
-        return None
-
-
 def _expected_slug(asset: str, label: str, start_ts: int) -> str:
     return f"{asset}-updown-{label}-{start_ts}"
 
@@ -89,29 +73,11 @@ def _extract_market_fields(event: dict) -> tuple[str, list[str], int | None, int
 async def get_window_tokens(asset: str, label: str, start_ts: int) -> tuple[str, str] | None:
     """Токены (UP, DOWN) окна по точному слагу {asset}-updown-{label}-{start_ts}.
     None — такого рынка (пока) нет."""
-    slug = _expected_slug(asset.lower(), label, int(start_ts))
-    event = await _fetch_event_by_slug(slug)
+    event = await _fetch_event_by_slug(_expected_slug(asset.lower(), label, int(start_ts)))
     if event is None:
         return None
-    cid, (up_token, down_token), _start, _end = _extract_market_fields(event)
-    if cid:
-        condition_ids[slug] = cid
-    td = _taker_delay(event)
-    if td is not None:
-        taker_delay_ms[slug] = td
+    _cid, (up_token, down_token), _start, _end = _extract_market_fields(event)
     return up_token, down_token
-
-
-async def get_condition_id(slug: str) -> str | None:
-    if slug in condition_ids:
-        return condition_ids[slug]
-    event = await _fetch_event_by_slug(slug)
-    if event is None:
-        return None
-    cid = _extract_market_fields(event)[0]
-    if cid:
-        condition_ids[slug] = cid
-    return cid
 
 
 async def get_resolution(slug: str) -> str | None:

@@ -2,10 +2,7 @@
 Цена Chainlink — та, по которой Polymarket закрывает Up/Down-рынки.
 
 Зачем боту. Исход окна 5m — «Up», если цена Chainlink в конце не ниже, чем в
-начале (страйк). С 07.08.2026 Polymarket сравнивает СРЕДНИЕ: среднее Chainlink за последние 30 с окна
-(15m — 60 с) против такого же среднего на конце прошлого окна (это и есть «цена, которую надо побить»).
-v7.1: twap() и strike_for(..., twap_sec) — так быстрый итог бота совпадает с официальным (по записанным
-окнам: 15m — 118 из 118, 5m — 95% даже по точкам раз в 3 с; по снимку было 95% и 89%). Бот ⏱ берёт отсюда страйк (цена на начало окна), текущую цену
+начале (страйк). Бот ⏱ берёт отсюда страйк (цена на начало окна), текущую цену
 (насколько она ушла от страйка — главное условие входа) и цену на конце окна
 (ранний исход, если стакан в последние секунды его не показал). Официальный
 исход приходит позже из Gamma API.
@@ -312,48 +309,13 @@ def price_after(asset: str, ts_sec: float, tolerance_sec: float = STRIKE_TOLERAN
     return None
 
 
-TWAP_MAX_GAP_SEC = 15.0        # дыра в данных длиннее — среднему не верим
-
-
-def twap(asset: str, a: float, b: float) -> float | None:
-    """Среднее по времени цены Chainlink на [a, b] (цена держится до следующей точки). None — данных ещё нет
-    (нужна точка не раньше b — иначе отрезок не закончился) или в них дыра."""
-    tss = _hist_ts.get(asset.lower())
-    if not tss or b <= a or tss[-1] < b:
-        return None
-    vals = _hist_val[asset.lower()]
-    i = bisect.bisect_right(tss, a) - 1
-    if i < 0:
-        if tss[0] - a > 5.0:
-            return None
-        i = 0
-    elif a - tss[i] > TWAP_MAX_GAP_SEC:
-        return None
-    total, t, v, j = 0.0, a, vals[i], i + 1
-    while j < len(tss) and tss[j] < b:
-        if tss[j] - t > TWAP_MAX_GAP_SEC:
-            return None
-        total += v * (tss[j] - t)
-        t, v, j = tss[j], vals[j], j + 1
-    if b - t > TWAP_MAX_GAP_SEC:
-        return None
-    total += v * (b - t)
-    return total / (b - a)
-
-
-def strike_for(slug: str, asset: str, start_ts: float, twap_sec: float = 0.0, now: float | None = None) -> float | None:
-    """Страйк рынка («цена, которую надо побить»). twap_sec > 0 — среднее Chainlink за twap_sec до начала окна
-    (правило Polymarket с 07.08.2026); пока данных нет — ждём до 10 с после начала, потом берём снимок на начало.
-    Найденный запоминаем — дальше рынок его не меняет."""
+def strike_for(slug: str, asset: str, start_ts: float) -> float | None:
+    """Страйк рынка по Chainlink: цена на момент начала окна. Найденный
+    запоминаем — дальше рынок его не меняет."""
     v = _strikes.get(slug)
     if v is not None:
         return v
-    if twap_sec > 0:
-        v = twap(asset, start_ts - twap_sec, start_ts)
-        if v is None and (_now() if now is None else now) < start_ts + 10:
-            return None
-    if v is None:
-        v = price_at(asset, start_ts)
+    v = price_at(asset, start_ts)
     if v is not None:
         if len(_strikes) > 2000:
             _strikes.clear()

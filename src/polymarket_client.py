@@ -24,9 +24,11 @@ Polymarket) — если после обновления вылезет что-�
 в самом боте. Перед LIVE обязательно прогони scripts/test_live_order.py.
 """
 from __future__ import annotations
+import functools
 import inspect
 import math
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 
 from config import settings
 from src import book_stream
@@ -169,6 +171,113 @@ def round_price_for_buy(price: float, tick_size: float) -> float:
     return round(steps * tick_size, 6)
 
 
+# ------------------------------------------------- точность сумм ордера ----
+#
+# Биржа принимает market-ордер BUY, только если сумма в USDC — не больше 2 знаков после запятой, а
+# количество акций (сумма / цена) — не больше 4. Акции считает SDK: при шаге цены рынка 0.01 он
+# округляет их до 4 знаков (биржа берёт), а при шаге 0.001 (Polymarket включает его, когда цена выше 0.96
+# или ниже 0.04) — до 5, и тогда биржа отвечает «invalid amounts, the market buy orders maker amount
+# supports a max accuracy of 2 decimals, taker amount a max of 4 decimals». Поэтому сумму перед отправкой
+# чуть уменьшаем (на центы), чтобы у SDK акции вышли не длиннее 4 знаков при любом шаге цены.
+
+MIN_ORDER_SHARES = 5.0         # меньше 5 акций биржа ордер не берёт — ниже этого сумму не режем
+SHARE_DECIMALS = 4             # столько знаков у акций принимает биржа
+_FINE_TICK_DECIMALS = 5        # столько знаков у акций оставляет SDK при шаге цены 0.001 / 0.005
+MAX_TRIM_CENTS = 100           # сумму режем не больше чем на $1 (обычно — на несколько центов)
+_AMOUNT_ERROR_MARKERS = ("invalid amount", "max accuracy")
+
+
+def _places(value: Decimal) -> int:
+    exp = value.normalize().as_tuple().exponent
+    return 0 if isinstance(exp, str) else max(0, -exp)
+
+
+def _quantize(value: Decimal, places: int, rounding: str) -> Decimal:
+    if _places(value) <= places:
+        return value
+    return value.quantize(Decimal(10) ** -places, rounding=rounding)
+
+
+@functools.lru_cache(maxsize=1)
+def _sdk_rounds_shares_up() -> bool:
+    """SDK до 0.11 округлял акции market-BUY с потолком цены вверх, с 0.11 — вниз (так сейчас)."""
+    try:
+        from importlib.metadata import version
+        major, minor = (int("".join(ch for ch in part if ch.isdigit()) or 0)
+                        for part in version("polymarket-client").split(".")[:2])
+        return (major, minor) < (0, 11)
+    except Exception:  # noqa: BLE001 — SDK не установлен или версия странная: считаем, что новый
+        return False
+
+
+def sdk_buy_shares(usdc: Decimal, price: Decimal, places: int, round_up: bool = False) -> Decimal:
+    """Акции market-ордера BUY на сумму usdc по цене price — так, как их считает SDK, когда оставляет
+    places знаков (повторяет его округление: сначала вверх до places+4 знаков, потом до places)."""
+    raw = usdc / price
+    if _places(raw) > places:
+        raw = _quantize(raw, places + 4, ROUND_CEILING)
+        if _places(raw) > places:
+            raw = _quantize(raw, places, ROUND_CEILING if round_up else ROUND_FLOOR)
+    return raw
+
+
+def buy_amount(amount_usdc: float, price: float, *, exact: bool = False,
+               min_shares: float = MIN_ORDER_SHARES) -> float | None:
+    """Наибольшая сумма в центах — не больше amount_usdc и не меньше чем на min_shares акций, — при которой
+    у market-ордера BUY по цене price акции выйдут не длиннее 4 знаков:
+      exact=False — после округления SDK при любом шаге цены рынка (0.01 или 0.001);
+      exact=True  — сумма / цена делится ровно, без всякого округления (подходит при любой версии SDK).
+    None — если такой суммы нет в пределах MAX_TRIM_CENTS."""
+    try:
+        p = Decimal(str(price))
+        cents = int((Decimal(str(amount_usdc)) * 100).to_integral_value(rounding=ROUND_FLOOR))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if p <= 0 or cents <= 0:
+        return None
+    floor_shares = Decimal(str(min_shares or 0))
+    round_up = _sdk_rounds_shares_up()
+    for c in range(cents, max(cents - MAX_TRIM_CENTS, 1) - 1, -1):
+        usdc = Decimal(c) / 100
+        if usdc / p < floor_shares:
+            break
+        shares = usdc / p if exact else sdk_buy_shares(usdc, p, _FINE_TICK_DECIMALS, round_up)
+        if _places(shares) <= SHARE_DECIMALS:
+            return float(usdc)
+    return None
+
+
+def exact_buy(amount_usdc: float, price_cap: float) -> tuple[float, float] | None:
+    """Запасной вариант, если биржа всё же отклонила суммы: (потолок цены, сумма), при которых сумма / цена
+    делится ровно. Сначала по тому же потолку, потом по потолку, округлённому вниз до 0.01 (при цене с 2
+    знаками такая сумма всегда находится в пределах $1). None — не нашлось."""
+    caps = [round(price_cap, 6)]
+    cap2 = math.floor(price_cap * 100 + 1e-9) / 100
+    if 0 < cap2 < price_cap - 1e-9:
+        caps.append(round(cap2, 2))
+    for cap in caps:
+        amount = buy_amount(amount_usdc, cap, exact=True)
+        if amount is not None:
+            return cap, amount
+    return None
+
+
+def is_amount_error(exc: BaseException) -> bool:
+    """Биржа отклонила ордер из-за точности сумм («invalid amounts … max accuracy …»)."""
+    text = _text(exc)
+    return any(marker in text for marker in _AMOUNT_ERROR_MARKERS)
+
+
+async def _market_buy(client, token_id: str, price_cap: float, amount_usdc: float, order_type: str):
+    return await client.place_market_order(
+        token_id=token_id,
+        side="BUY",
+        amount=f"{amount_usdc:.2f}",
+        max_price=str(round(price_cap, 6)),
+        order_type=order_type,
+    )
+
+
 async def place_buy_order(token_id: str, price_cap: float, amount_usdc: float, tick_size: float = 0.01,
                           order_type: str = "FOK") -> dict:
     """
@@ -177,19 +286,28 @@ async def place_buy_order(token_id: str, price_cap: float, amount_usdc: float, t
     количество акций). max_price — худшая допустимая цена исполнения:
     с ним SDK ставит ордер ровно по этой цене и не запрашивает стакан.
 
+    Сумму перед отправкой режем на центы под точность биржи (см. buy_amount). Если биржа всё равно
+    ответила «invalid amounts» — сразу один повтор с суммой, которая делится на цену ровно (exact_buy).
+
     order_type:
       "FOK" — всё или ничего;
       "FAK" — исполнить сколько есть по цене не хуже потолка, остаток
               отменить (так входит ⏱ бот — см. late_bot._live_buy).
     """
     client = await _get_client()
-    return await client.place_market_order(
-        token_id=token_id,
-        side="BUY",
-        amount=str(round(amount_usdc, 2)),
-        max_price=str(price_cap),
-        order_type=order_type,
-    )
+    amount = buy_amount(amount_usdc, price_cap)
+    if amount is None:
+        amount = round(amount_usdc, 2)
+    try:
+        return await _market_buy(client, token_id, price_cap, amount, order_type)
+    except Exception as exc:  # noqa: BLE001
+        if not is_amount_error(exc):
+            raise
+        retry = exact_buy(amount_usdc, price_cap)
+        if retry is None or (abs(retry[0] - price_cap) < 1e-9 and abs(retry[1] - amount) < 1e-9):
+            raise
+        cap2, amount2 = retry
+        return await _market_buy(client, token_id, cap2, amount2, order_type)
 
 
 def filled_amounts(resp) -> tuple[float, float] | None:

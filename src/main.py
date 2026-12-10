@@ -1,56 +1,60 @@
 """
-Точка входа. v8.0 — 🔎 сканер кошельков: ищет на крипто-рынках Up/Down Polymarket кошельки, которые стабильно
-зарабатывают, разбирает их сделки и наблюдает за выбранными. Ничего не покупает.
+Точка входа ⏱ бота позднего входа на 5m-рынках.
 
 Фоновые задачи:
-  - wallets  — рынки (Gamma) → сделки (Data API) → оценка → 🔬 паспорта → ⭐ наблюдение → сводка, чистка базы;
-  - Telegram — меню: 🏆 Топ, ⭐ Наблюдение, 📡 Сканер, 📋 Критерии, 📤 Файлы, ⏸ Пауза.
-Модули мейкера (maker, live, book_stream, sports, …) остались в папке, но не запускаются.
+  - book_stream    — живой стакан Polymarket (WebSocket);
+  - chainlink_feed — цена Chainlink (страйк, текущая цена, исход окна);
+  - atr_feed       — ATR по 1-минутным свечам Binance;
+  - late_bot       — 🔁 запись окон всех монет и ⏱ ставки (тест и реальные);
+  - late15         — ⏱15 запись окон 15m и тестовые ставки по ним (реальных нет; свой цикл);
+  - reporting      — файлы в Telegram раз в REPORT_INTERVAL_HOURS;
+  - Telegram       — меню и уведомления.
 """
 from __future__ import annotations
 import asyncio
 import logging
-import time
 
-from src import runtime_state, selfcheck, storage, telegram_ui, wallets
+from config import settings
+from src import (atr_feed, book_stream, chainlink_feed, late15, late_bot, radar, reporting, runtime_state, storage,
+                 telegram_notify)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logging.getLogger("httpx").setLevel(logging.WARNING)          # иначе каждый запрос к API — строка в логе
-log = logging.getLogger("polymarket-wallet-scanner")
-
-
-async def _check_api() -> None:
-    try:
-        await telegram_ui.notify(await wallets.api_check())
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Проверка API: %s", exc)
+log = logging.getLogger("polymarket-5m-late-bot")
 
 
 async def main():
     storage.init_db()
-    runtime_state.reset_cache()
-    migrated = runtime_state.migrate(time.time())
-    app = telegram_ui.build_app()
+    runtime_state.init_from_db()
+    if not late_bot.rule_since():
+        late_bot.mark_rule_change()      # первый запуск: итоги «по нынешнему правилу» — с него
+
+    # Защита от «тихого» LIVE без ключа: в базе сохранён LIVE, а ключа сейчас нет
+    forced_dry = False
+    if not runtime_state.get("dry_run") and not settings.POLY_PRIVATE_KEY:
+        runtime_state.set("dry_run", True)
+        forced_dry = True
+
+    app = telegram_notify.build_app()
     async with app:
         await app.start()
         await app.updater.start_polling()
         try:
-            text = telegram_ui.startup_text()
-            if migrated:
-                text += "\n\n" + migrated
-            sc = selfcheck.check()
-            if sc:
-                text += "\n\n" + sc
-            await telegram_ui.notify(text)
+            await telegram_notify.notify(telegram_notify.startup_text(forced_dry))
         except Exception as exc:  # noqa: BLE001
             log.warning("Стартовое сообщение не ушло: %s", exc)
-        check = asyncio.create_task(_check_api())                      # 🔌 сразу видно, отвечают ли API
-        task = asyncio.create_task(wallets.run_forever(telegram_ui.notify))
+
+        jobs = [chainlink_feed.run_forever(), atr_feed.run_forever(), late_bot.run_forever(), late15.run_forever(),
+                reporting.report_loop()]
+        if settings.USE_LIVE_BOOK_STREAM:
+            jobs.append(book_stream.run_forever())
+        if settings.RADAR_ENABLED:
+            jobs.append(radar.run_forever())
+        tasks = [asyncio.create_task(j) for j in jobs]
         try:
-            await task
+            await asyncio.gather(*tasks)
         finally:
-            check.cancel()
-            task.cancel()
+            for t in tasks:
+                t.cancel()
             await app.updater.stop()
             await app.stop()
 
