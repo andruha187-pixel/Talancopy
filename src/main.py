@@ -15,7 +15,7 @@ import asyncio
 import logging
 
 from config import settings
-from src import (atr_feed, book_stream, chainlink_feed, late15, late_bot, radar, reporting, runtime_state, storage,
+from src import (atr_feed, book_stream, chainlink_feed, late15, late_bot, reporting, runtime_state, storage,
                  telegram_notify)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -47,8 +47,6 @@ async def main():
                 reporting.report_loop()]
         if settings.USE_LIVE_BOOK_STREAM:
             jobs.append(book_stream.run_forever())
-        if settings.RADAR_ENABLED:
-            jobs.append(radar.run_forever())
         tasks = [asyncio.create_task(j) for j in jobs]
         try:
             await asyncio.gather(*tasks)

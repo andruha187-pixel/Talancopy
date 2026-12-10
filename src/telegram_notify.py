@@ -27,7 +27,7 @@ from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from config import settings
-from src import late15, late_bot, radar, runtime_state, storage
+from src import late15, late_bot, runtime_state, storage
 
 log = logging.getLogger("telegram")
 
@@ -1431,12 +1431,6 @@ async def _cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(_fit(stats_full()))
 
 
-async def _cmd_radar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _is_owner(update):
-        return
-    await update.message.reply_text(_fit(radar.report_text()))
-
-
 async def _on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_owner(update) or update.message is None:
         return
@@ -1464,7 +1458,6 @@ def build_app() -> Application:
         _app.add_handler(CommandHandler(name, _cmd_menu))
     _app.add_handler(CommandHandler("settings", _cmd_settings))
     _app.add_handler(CommandHandler("stats", _cmd_stats))
-    _app.add_handler(CommandHandler("radar", _cmd_radar))
     _app.add_handler(CallbackQueryHandler(_on_callback))
     _app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _on_text))
     return _app
@@ -1493,7 +1486,7 @@ def startup_text(forced_dry: bool = False) -> str:
                      "Сейчас режим, монеты и настройки — по умолчанию, статистика пустая.")
     if not settings.USE_LIVE_BOOK_STREAM:
         lines.append("⚠️ USE_LIVE_BOOK_STREAM=false — без живого стакана ставок не будет.")
-    lines.append("/menu — управление, /settings — настройки, /radar — состояние BTC Radar.")
+    lines.append("/menu — управление, /settings — настройки.")
     return "\n".join(lines)
 
 
