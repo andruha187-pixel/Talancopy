@@ -169,9 +169,6 @@ class Settings:
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
 
-    # --- BTC Radar: публичные WebSocket-источники, без торговли ---
-    RADAR_ENABLED: bool = _get_bool("RADAR_ENABLED", True)
-
     # --- База и отчёты ---
     DB_PATH: str = os.getenv("DB_PATH", "data/bot.db")
     REPORT_INTERVAL_HOURS: float = _get_float("REPORT_INTERVAL_HOURS", 4.0)
