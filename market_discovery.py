@@ -14,10 +14,6 @@ import httpx
 from config import settings
 
 
-# slug -> condition id (нужен, чтобы погасить выигрыш)
-condition_ids: dict[str, str] = {}
-
-
 def _expected_slug(asset: str, label: str, start_ts: int) -> str:
     return f"{asset}-updown-{label}-{start_ts}"
 
@@ -77,26 +73,11 @@ def _extract_market_fields(event: dict) -> tuple[str, list[str], int | None, int
 async def get_window_tokens(asset: str, label: str, start_ts: int) -> tuple[str, str] | None:
     """Токены (UP, DOWN) окна по точному слагу {asset}-updown-{label}-{start_ts}.
     None — такого рынка (пока) нет."""
-    slug = _expected_slug(asset.lower(), label, int(start_ts))
-    event = await _fetch_event_by_slug(slug)
+    event = await _fetch_event_by_slug(_expected_slug(asset.lower(), label, int(start_ts)))
     if event is None:
         return None
-    cid, (up_token, down_token), _start, _end = _extract_market_fields(event)
-    if cid:
-        condition_ids[slug] = cid
+    _cid, (up_token, down_token), _start, _end = _extract_market_fields(event)
     return up_token, down_token
-
-
-async def get_condition_id(slug: str) -> str | None:
-    if slug in condition_ids:
-        return condition_ids[slug]
-    event = await _fetch_event_by_slug(slug)
-    if event is None:
-        return None
-    cid = _extract_market_fields(event)[0]
-    if cid:
-        condition_ids[slug] = cid
-    return cid
 
 
 async def get_resolution(slug: str) -> str | None:

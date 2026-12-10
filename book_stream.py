@@ -6,10 +6,6 @@
 входа цена уже лежит в памяти, обновлённая пушем с сервера, без REST-запроса
 в момент решения.
 
-Мейкер-боту отсюда нужны: лучшие цены и объёмы на уровнях (очередь перед нашей
-заявкой) и лента сделок (last_trade_price) — по ней тест решает, исполнилась
-бы наша заявка.
-
 Формат сообщений — по официальной документации Polymarket
 (wss://ws-subscriptions-clob.polymarket.com/ws/market):
   {"type": "market", "assets_ids": [...], "custom_feature_enabled": true}
@@ -47,18 +43,6 @@ WATCHDOG_MIN_INTERVAL_MS = 30000  # не чаще раза в 30 с
 # server_ms — поле timestamp сообщения Polymarket (их часы), может быть None.
 # Сейчас слушателей нет — крючок оставлен для исследований.
 _listeners: list = []
-# Кому сообщать о сделке: fn(asset_id, price, size, side, server_ms, recv_ms).
-_trade_listeners: list = []
-
-
-def add_trade_listener(fn) -> None:
-    if fn not in _trade_listeners:
-        _trade_listeners.append(fn)
-
-
-def remove_trade_listener(fn) -> None:
-    if fn in _trade_listeners:
-        _trade_listeners.remove(fn)
 
 
 def add_listener(fn) -> None:
@@ -200,56 +184,17 @@ def best_bid(asset: str) -> float | None:
     return max(b["bids"])
 
 
-def without(levels: dict, mine: dict | None) -> dict:
-    """Уровни стакана без наших заявок (mine: цена -> акций). Наш объём больше уровня — уровня нет."""
-    if not mine:
-        return levels
-    out = dict(levels)
-    for p, sz in mine.items():
-        for lp in list(out):
-            if abs(lp - p) < 1e-6:
-                rest = out[lp] - sz
-                if rest > 1e-6:
-                    out[lp] = rest
-                else:
-                    del out[lp]
-                break
-    return out
-
-
-def top_of_book(asset: str, minus_bids: dict | None = None, minus_asks: dict | None = None) -> tuple:
+def top_of_book(asset: str) -> tuple:
     """(лучший бид, объём на нём, лучший аск, объём на нём). None по отсутствующей стороне.
-    Один проход по стакану — для записи точки пути (симуляция мейкера хочет и бид, и объёмы).
-    minus_bids / minus_asks — наши реальные заявки {цена: акций}: так реал смотрит на стакан без себя."""
+    Один проход по стакану — для записи точки пути (симуляция мейкера хочет и бид, и объёмы)."""
     b = _books.get(asset)
     if not b:
         return (None, None, None, None)
-    bids = without(b.get("bids") or {}, minus_bids)
-    asks = without(b.get("asks") or {}, minus_asks)
+    bids, asks = b.get("bids") or {}, b.get("asks") or {}
     bid = max(bids) if bids else None
     ask = min(asks) if asks else None
     return (bid, bids.get(bid) if bid is not None else None,
             ask, asks.get(ask) if ask is not None else None)
-
-
-def level_size(asset: str, side: str, price: float) -> float:
-    """Объём на уровне цены: side "bid" / "ask". Нет уровня — 0."""
-    b = _books.get(asset)
-    if not b:
-        return 0.0
-    levels = b.get("bids" if side == "bid" else "asks") or {}
-    for p, sz in levels.items():
-        if abs(p - price) < 1e-9:
-            return float(sz)
-    return 0.0
-
-
-def ask_size_upto(asset: str, max_price: float) -> float:
-    """Сколько акций продают не дороже max_price (продавцы, которые исполнили бы нашу покупку по этой цене)."""
-    b = _books.get(asset)
-    if not b or not b.get("asks"):
-        return 0.0
-    return sum(sz for p, sz in b["asks"].items() if p <= max_price + 1e-9)
 
 
 def ask_liquidity_usdc(asset: str, depth_levels: int = 5) -> float:
@@ -328,8 +273,6 @@ def _handle_message(msg: dict, recv_ms: int | None = None) -> None:
         new_tick = msg.get("new_tick_size")
         if asset in _books and new_tick:
             _books[asset]["tick_size"] = float(new_tick)
-    elif event_type == "last_trade_price":
-        _handle_trade(msg, recv_ms)
     if touched and _listeners:
         recv = now_ms() if recv_ms is None else recv_ms
         server = _server_ms(msg)
@@ -339,26 +282,6 @@ def _handle_message(msg: dict, recv_ms: int | None = None) -> None:
                     fn(asset, recv, server)
                 except Exception as exc:  # noqa: BLE001 — слушатель не должен ронять поток
                     log.debug("Слушатель стакана упал: %s", exc)
-
-
-def _handle_trade(msg: dict, recv_ms: int | None) -> None:
-    """Сделка на рынке → слушателям. Цена и объём — как прислал сервер (в единицах этого токена)."""
-    asset = str(msg.get("asset_id") or "")
-    try:
-        price = float(msg.get("price"))
-        size = float(msg.get("size"))
-    except (TypeError, ValueError):
-        return
-    if not asset or size <= 0 or not (0 < price < 1):
-        return
-    recv = now_ms() if recv_ms is None else recv_ms
-    server = _server_ms(msg)
-    side = str(msg.get("side") or "").upper()
-    for fn in list(_trade_listeners):
-        try:
-            fn(asset, price, size, side, server, recv)
-        except Exception as exc:  # noqa: BLE001 — слушатель не должен ронять поток
-            log.debug("Слушатель сделок упал: %s", exc)
 
 
 async def run_forever() -> None:
