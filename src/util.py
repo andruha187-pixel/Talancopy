@@ -1,136 +1,100 @@
-"""Мелкие общие помощники: время, адреса, форматирование, комиссии, тики."""
+"""Мелкие помощники: разбор времени и списков из API, формат чисел и времени для сообщений."""
 from __future__ import annotations
-
-import html
 import json
-import math
 import re
 import time
+from datetime import datetime, timezone
 
-try:  # orjson в 3-10 раз быстрее на разборе потоков (RTDS, логи блокчейна)
-    import orjson as _orjson
-
-    def loads(raw):
-        return _orjson.loads(raw)
-
-    def dumps(obj) -> str:
-        return _orjson.dumps(obj).decode()
-except Exception:  # noqa: BLE001 — локально/в тестах orjson может не быть
-    def loads(raw):
-        return json.loads(raw)
-
-    def dumps(obj) -> str:
-        return json.dumps(obj, separators=(",", ":"))
+MSK_SHIFT = 3 * 3600          # сообщения пишем по Москве (как в остальных ботах), в базе — UTC
 
 
-ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
-
-
-def now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def now_s() -> float:
+def now() -> float:
     return time.time()
 
 
-def norm_addr(addr: str | None) -> str | None:
-    """'0xAbC…' -> '0xabc…'; None, если это не адрес."""
-    if not addr:
+def parse_ts(x) -> int | None:
+    """Время из API в секунды UTC. Понимает ISO ('2026-07-20T14:00:00Z', '2026-07-20 14:00:00+00'),
+    числа в секундах и миллисекундах. Пусто/мусор → None."""
+    if x is None or x == "":
         return None
-    m = ADDR_RE.fullmatch(addr.strip())
-    return m.group(0).lower() if m else None
-
-
-def find_addr(text: str | None) -> str | None:
-    """Первый адрес в произвольном тексте (в т.ч. в ссылке на профиль)."""
-    if not text:
+    if isinstance(x, (int, float)):
+        v = float(x)
+        if v <= 0:
+            return None
+        return int(v / 1000) if v > 1e11 else int(v)
+    s = str(x).strip()
+    if not s:
         return None
-    m = ADDR_RE.search(text)
-    return m.group(0).lower() if m else None
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        return parse_ts(float(s))
+    s2 = s.replace("Z", "+00:00")
+    s2 = re.sub(r"([+-]\d{2})$", r"\1:00", s2)          # '+00' → '+00:00'
+    s2 = re.sub(r"(\.\d{6})\d+", r"\1", s2)             # наносекунды → микро
+    try:
+        d = datetime.fromisoformat(s2)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return int(d.timestamp())
 
 
-def short_addr(addr: str) -> str:
-    return f"{addr[:6]}…{addr[-4:]}" if addr and len(addr) > 12 else (addr or "")
+def parse_list(x) -> list:
+    """Поле API бывает списком или JSON-строкой ('["A","B"]'). Возвращаем список (или [])."""
+    if x is None:
+        return []
+    if isinstance(x, list):
+        return x
+    if isinstance(x, str):
+        s = x.strip()
+        if not s:
+            return []
+        try:
+            v = json.loads(s)
+        except ValueError:
+            return [p.strip() for p in s.split(",") if p.strip()]
+        return v if isinstance(v, list) else []
+    return []
 
 
-def fnum(x, default: float = 0.0) -> float:
+def fnum(x) -> float | None:
     try:
         v = float(x)
-        return v if math.isfinite(v) else default
     except (TypeError, ValueError):
-        return default
+        return None
+    return v if v == v else None          # NaN → None
 
 
-def esc(text) -> str:
-    return html.escape(str(text if text is not None else ""), quote=False)
+def iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def money(x: float, sign: bool = False) -> str:
-    x = fnum(x)
-    if sign:
-        return f"{'+' if x >= 0 else '−'}${abs(x):,.2f}"
-    return f"${x:,.2f}"
-
-
-def cut(text: str | None, n: int = 48) -> str:
-    text = (text or "").strip()
-    return text if len(text) <= n else text[: n - 1] + "…"
-
-
-def fmt_age(seconds: float) -> str:
-    seconds = max(0, int(seconds))
-    if seconds < 90:
-        return f"{seconds}с"
-    if seconds < 5400:
-        return f"{seconds // 60}м"
-    if seconds < 172800:
-        return f"{seconds / 3600:.1f}ч"
-    return f"{seconds / 86400:.1f}д"
-
-
-def fmt_ts(ts: float | None) -> str:
+def msk(ts: float | None, fmt: str = "%d.%m %H:%M") -> str:
     if not ts:
         return "—"
-    return time.strftime("%d.%m %H:%M", time.gmtime(ts)) + " UTC"
+    return datetime.fromtimestamp(ts + MSK_SHIFT, timezone.utc).strftime(fmt)
 
 
-# --- Цена и тик -------------------------------------------------------------
-
-def floor_tick(price: float, tick: float) -> float:
-    if tick <= 0:
-        tick = 0.01
-    steps = math.floor(price / tick + 1e-6)
-    return round(steps * tick, 6)
+def money(x: float) -> str:
+    sign = "+" if x > 0 else ("−" if x < 0 else "")
+    return f"{sign}${abs(x):,.0f}" if abs(x) >= 100 else f"{sign}${abs(x):.2f}"
 
 
-def ceil_tick(price: float, tick: float) -> float:
-    if tick <= 0:
-        tick = 0.01
-    steps = math.ceil(price / tick - 1e-6)
-    return round(steps * tick, 6)
+def pct(x: float | None, digits: int = 1) -> str:
+    if x is None:
+        return "—"
+    return f"{x * 100:.{digits}f}%"
 
 
-def clamp_price(price: float, tick: float) -> float:
-    """Цена ордера должна лежать в [tick, 1 − tick]."""
-    return round(min(max(price, tick), 1.0 - tick), 6)
+def spct(x: float | None, digits: int = 1) -> str:
+    """Знаковый процент (для EV): +1.2% / −0.8%."""
+    if x is None:
+        return "—"
+    v = x * 100
+    sign = "+" if v > 0.0 else ("−" if v < 0.0 else "")
+    return f"{sign}{abs(v):.{digits}f}%"
 
 
-# --- Комиссии Polymarket ------------------------------------------------------
-# fee = shares × rate × (p × (1 − p))^exponent, платит только тейкер
-# (docs.polymarket.com/trading/fees). Ставки по категориям — на случай,
-# если у рынка не пришёл feeSchedule.
-
-CATEGORY_FEE_RATES = {
-    "crypto": 0.07, "sports": 0.05, "finance": 0.04, "politics": 0.04,
-    "economics": 0.05, "culture": 0.05, "weather": 0.05, "mentions": 0.04,
-    "tech": 0.04, "geopolitics": 0.0,
-}
-DEFAULT_FEE_RATE = 0.05
-
-
-def taker_fee(shares: float, price: float, rate: float, exponent: float = 1.0) -> float:
-    if shares <= 0 or rate <= 0 or not (0 < price < 1):
-        return 0.0
-    fee = shares * rate * (price * (1.0 - price)) ** exponent
-    return 0.0 if fee < 0.0001 else fee
+def esc(s) -> str:
+    """Экранирование для parse_mode=HTML."""
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

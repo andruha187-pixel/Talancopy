@@ -1,58 +1,65 @@
 """
-Точка входа ⏱ бота позднего входа на 5m-рынках.
+Точка входа киберспорт-бота (исследование, без денег).
 
 Фоновые задачи:
-  - book_stream    — живой стакан Polymarket (WebSocket);
-  - chainlink_feed — цена Chainlink (страйк, текущая цена, исход окна);
-  - atr_feed       — ATR по 1-минутным свечам Binance;
-  - late_bot       — 🔁 запись окон всех монет и ⏱ ставки (тест и реальные);
-  - late15         — ⏱15 запись окон 15m и тестовые ставки по ним (реальных нет; свой цикл);
-  - reporting      — файлы в Telegram раз в REPORT_INTERVAL_HOURS;
-  - Telegram       — меню и уведомления.
+  - backfill  — история закрытых матчей и все сделки по ним (сам догружает новые раз в несколько часов);
+  - live      — живые матчи: стакан, бумажные сделки по правилам-кандидатам;
+  - sports_ws — счёт живых матчей (карта, счёт по картам);
+  - daily     — итог суток в Telegram;
+  - Telegram  — меню, отчёт, выгрузки, диагностика.
 """
 from __future__ import annotations
 import asyncio
 import logging
+import time
 
 from config import settings
-from src import (atr_feed, book_stream, chainlink_feed, late15, late_bot, reporting, runtime_state, storage,
-                 telegram_notify)
+from src import backfill, live, runtime_state, sports_ws, storage, telegram_ui
+from src.net import api
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("polymarket-5m-late-bot")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("esports-bot")
+
+
+async def daily_loop() -> None:
+    while True:
+        t = time.time()
+        nxt = (t // 86400) * 86400 + settings.DAILY_REPORT_HOUR_UTC * 3600
+        if nxt <= t:
+            nxt += 86400
+        await asyncio.sleep(nxt - t)
+        try:
+            await telegram_ui.notify(telegram_ui.daily_text())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Итог суток не ушёл: %s", exc)
 
 
 async def main():
     storage.init_db()
     runtime_state.init_from_db()
-    if not late_bot.rule_since():
-        late_bot.mark_rule_change()      # первый запуск: итоги «по нынешнему правилу» — с него
-
-    # Защита от «тихого» LIVE без ключа: в базе сохранён LIVE, а ключа сейчас нет
-    forced_dry = False
-    if not runtime_state.get("dry_run") and not settings.POLY_PRIVATE_KEY:
-        runtime_state.set("dry_run", True)
-        forced_dry = True
-
-    app = telegram_notify.build_app()
+    backfill.notify = telegram_ui.notify
+    live.notify = telegram_ui.notify
+    if not settings.TELEGRAM_BOT_TOKEN:
+        log.error("TELEGRAM_BOT_TOKEN не задан — работаю без Telegram (только сбор данных)")
+        await asyncio.gather(backfill.run_forever(), live.run_forever(), sports_ws.run_forever())
+        return
+    app = telegram_ui.build_app()
     async with app:
         await app.start()
-        await app.updater.start_polling()
+        await app.updater.start_polling(drop_pending_updates=True)
         try:
-            await telegram_notify.notify(telegram_notify.startup_text(forced_dry))
+            await telegram_ui.notify(telegram_ui.startup_text())
         except Exception as exc:  # noqa: BLE001
             log.warning("Стартовое сообщение не ушло: %s", exc)
-
-        jobs = [chainlink_feed.run_forever(), atr_feed.run_forever(), late_bot.run_forever(), late15.run_forever(),
-                reporting.report_loop()]
-        if settings.USE_LIVE_BOOK_STREAM:
-            jobs.append(book_stream.run_forever())
-        tasks = [asyncio.create_task(j) for j in jobs]
+        tasks = [asyncio.create_task(j) for j in (backfill.run_forever(), live.run_forever(),
+                                                  sports_ws.run_forever(), daily_loop())]
         try:
             await asyncio.gather(*tasks)
         finally:
             for t in tasks:
                 t.cancel()
+            await api.close()
             await app.updater.stop()
             await app.stop()
 
