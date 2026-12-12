@@ -125,7 +125,7 @@ def done_text() -> str:
             "Жми «📈 Отчёт».")
 
 
-DISCOVER_V = 2      # v2: курсорная выдача /events/keyset — старый поиск упирался в предел offset и мог пропустить матчи
+DISCOVER_V = 3      # v2: курсор /events/keyset (offset упирался в предел); v3: уровень турнира и id матча у событий
 
 
 def needs_full_pass() -> bool:

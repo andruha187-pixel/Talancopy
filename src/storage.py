@@ -50,7 +50,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_paper ON paper(rule, cid);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 """
 
-EVENT_COLS = ["id", "slug", "title", "game", "league", "start_ts", "end_ts", "finished_ts", "closed", "tags", "source"]
+EVENT_COLS = ["id", "slug", "title", "game", "league", "start_ts", "end_ts", "finished_ts", "closed", "tags", "source",
+              "tier", "game_id"]
+MIGRATIONS = {"events": [("tier", "INTEGER"), ("game_id", "TEXT")]}
 MARKET_COLS = ["cid", "mid", "event_id", "slug", "question", "git", "game", "kind", "map_no", "bo", "smt", "out0",
                "out1", "tok0", "tok1", "alt0", "alt1", "start_ts", "closed_ts", "closed", "pay0", "pay1", "volume",
                "delay", "fee_rate", "fee_exp"]
@@ -80,6 +82,11 @@ def init_db() -> None:
     with _lock:
         c = conn()
         c.executescript(SCHEMA)
+        for table, cols in MIGRATIONS.items():          # база от прошлой версии: добавляем новые колонки
+            have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+            for name, typ in cols:
+                if name not in have:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
         c.commit()
 
 
@@ -235,7 +242,7 @@ def iter_ok_markets(kinds: tuple = ("match", "map")):
     """(строка рынка, путь) для всех загруженных рынков нужных типов — по одному, чтобы не держать всё в памяти."""
     ph = ",".join("?" * len(kinds))
     rows = q(f"SELECT m.*, e.title AS ev_title, e.league AS league, e.slug AS ev_slug, "
-             f"e.finished_ts AS ev_finished FROM markets m "
+             f"e.finished_ts AS ev_finished, e.tier AS tier FROM markets m "
              f"LEFT JOIN events e ON e.id=m.event_id WHERE m.status='ok' AND m.kind IN ({ph}) ORDER BY m.start_ts",
              kinds)
     for r in rows:

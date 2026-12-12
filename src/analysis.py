@@ -289,12 +289,21 @@ class Result:
         return a.summary(self.params.stake) if a is not None else None
 
 
+def _get(row, key: str):
+    """Поле строки рынка, которого может не быть (старая база / тестовые словари)."""
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
+
+
 def market_record(row, T, R, U, start, cap, truncated) -> dict:
     i0 = bisect_left(T, start)
     pre0 = R[i0 - 1] if i0 > 0 else (R[0] if R else None)
     return {
         "cid": row["cid"], "title": row["ev_title"] or row["question"], "game": row["game"], "kind": row["kind"],
-        "map_no": row["map_no"], "bo": row["bo"], "league": row["league"] or "", "start": start, "cap": cap,
+        "map_no": row["map_no"], "bo": row["bo"], "league": row["league"] or "", "tier": _get(row, "tier"),
+        "start": start, "cap": cap,
         "n": len(T), "pre0": round(pre0, 4) if pre0 is not None else None, "pay0": row["pay0"],
         "volume_usd": round(sum(U), 2), "truncated": int(truncated),
         "out0": row["out0"], "out1": row["out1"],
@@ -355,7 +364,8 @@ def entry_record(row, ent: dict, feats: dict, prm: Params, lo: float, D: int, st
     rec = {
         "cid": row["cid"], "title": row["ev_title"] or row["question"], "question": row["question"],
         "game": row["game"], "kind": row["kind"], "map_no": row["map_no"], "bo": row["bo"],
-        "league": row["league"] or "", "team": row["out0"] if s == 0 else row["out1"], "side": s,
+        "league": row["league"] or "", "tier": _get(row, "tier"), "team": row["out0"] if s == 0 else row["out1"],
+        "side": s,
         "lo": lo, "D": D, "start": start, "te": ent["te"], "price": round(ent["price"], 4), "P": round(P, 4),
         "cost": round(c, 5), "pay": pay, "win": 1 if pay >= 0.999 else 0, "pnl": round(pnl, 5),
         "vol_total": round(vol_total, 2), "to_end_min": round((cap - ent["te"]) / 60.0, 1),
@@ -420,7 +430,7 @@ def run(prm: Params, kinds=("match", "map"), game_ok=None, d_list=D_LIST, lo_lis
         if game_ok is not None and not game_ok(row["game"]):
             continue
         res.n_markets += 1
-        fin = row["ev_finished"] if "ev_finished" in row.keys() else None
+        fin = _get(row, "ev_finished")
         mrec, ents, why = analyze_market(row, path, trunc, prm, d_list, lo_list, fin)
         if why:
             res.skipped[why] = res.skipped.get(why, 0) + 1
@@ -560,6 +570,7 @@ CONDS = [
     ("Dota2", lambda r: r["game"] == "Dota2"),
     ("Valorant", lambda r: r["game"] == "Valorant"),
     ("Bo3", lambda r: r["bo"] == 3),
+    ("турнир 1–3 уровня", lambda r: (r.get("tier") or 9) <= 3),
     ("объём ≥$20k", lambda r: r["vol_total"] >= 20000),
     ("в игре ≥30 мин", lambda r: r["mins"] >= 30),
     ("поток за нас", lambda r: r["flow5"] > 0.3),

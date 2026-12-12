@@ -73,6 +73,11 @@ class Tracked:
     closed: bool = False
     checked_close: float = 0.0
     slug_ev: str = ""
+    ev_game_id: str = ""            # id матча у события — по нему же приходит счёт из Sports WS
+    ev_score: str = ""
+    ev_period: str = ""
+    decided: int | None = None      # исход рынка уже ясен (цена стороны ≥0.995) — какая сторона
+    decided_since: float = 0.0
     finished: bool = False          # матч закончился (стакана нет / торги закрыты / счёт «ended») — ждём итога
     finished_at: float = 0.0
     finished_why: str = ""
@@ -90,7 +95,8 @@ def from_row(r: dict) -> Tracked:
     return Tracked(cid=r["cid"], mid=r["mid"], event_id=r["event_id"], title=r.get("title") or r["question"],
                    game=r["game"], kind=r["kind"], map_no=r["map_no"], start=int(r["start_ts"]), out0=r["out0"],
                    out1=r["out1"], toks=toks, alts=[r["alt0"], r["alt1"]], delay=r["delay"] or 0,
-                   fee_rate=r["fee_rate"], fee_exp=r["fee_exp"], slug_ev=r.get("slug_ev") or "")
+                   fee_rate=r["fee_rate"], fee_exp=r["fee_exp"], slug_ev=r.get("slug_ev") or "",
+                   ev_game_id=r.get("ev_game_id") or "")
 
 
 def mark_finished(m: Tracked, why: str, t: float | None = None) -> None:
@@ -101,10 +107,12 @@ def mark_finished(m: Tracked, why: str, t: float | None = None) -> None:
 
 # ---------------- поиск живых матчей ----------------
 async def _on_open_event(ev: dict, source: str) -> None:
-    """Открытое событие: в базу и в слежку — только рынки «матч/карта», которые идут или начнутся скоро."""
+    """Открытое событие: в базу и в слежку — только рынки «матч/карта», которые идут или начнутся скоро.
+    У уже отслеживаемых обновляем счёт и признаки конца матча (ended у события, acceptingOrders у рынка)."""
     t = now()
     kinds = runtime_state.kinds()
     er = None
+    ev_ended = ev.get("ended") is True or str(ev.get("ended")).lower() == "true"
     for m in ev.get("markets") or []:
         if not isinstance(m, dict):
             continue
@@ -115,9 +123,13 @@ async def _on_open_event(ev: dict, source: str) -> None:
             continue
         if mr["cid"] in TRACK:
             tm = TRACK[mr["cid"]]
-            acc = m.get("acceptingOrders")
-            if acc is False and t > tm.start + 600:
-                mark_finished(tm, "торги закрыты")
+            tm.ev_score, tm.ev_period = str(ev.get("score") or ""), str(ev.get("period") or "")
+            tm.ev_game_id = tm.ev_game_id or str(ev.get("gameId") or "")
+            if t > tm.start + 600:
+                if ev_ended:
+                    mark_finished(tm, "матч окончен")
+                elif m.get("acceptingOrders") is False:
+                    mark_finished(tm, "торги закрыты")
             continue
         if not runtime_state.games_ok(mr["game"]) or not (mr["tok0"] or mr["alt0"]):
             continue
@@ -127,9 +139,14 @@ async def _on_open_event(ev: dict, source: str) -> None:
         storage.upsert_market(mr, kinds)
         mr["title"] = er["title"]
         mr["slug_ev"] = er["slug"]
+        mr["ev_game_id"] = er["game_id"]
         tm = from_row(mr)
-        if m.get("acceptingOrders") is False and t > tm.start + 600:
-            mark_finished(tm, "торги закрыты")
+        tm.ev_score, tm.ev_period = str(ev.get("score") or ""), str(ev.get("period") or "")
+        if t > tm.start + 600:
+            if ev_ended:
+                mark_finished(tm, "матч окончен")
+            elif m.get("acceptingOrders") is False:
+                mark_finished(tm, "торги закрыты")
         TRACK[mr["cid"]] = tm
 
 
@@ -138,7 +155,9 @@ async def discovery_once() -> None:
     — полный проход по открытым событиям (на случай, если у событий не заполнено время начала)."""
     t = now()
     win = (t - settings.LIVE_LOOKBACK_H * 3600, t + settings.LIVE_LEAD_MIN * 60)
-    stats = await gamma.discover(1, closed=False, on_event=_on_open_event, window=win)
+    stats = await gamma.discover(1, closed=False, on_event=_on_open_event, window=win, only_slug=True)
+    if sum(stats.values()) == 0:
+        stats = await gamma.discover(1, closed=False, on_event=_on_open_event, window=win)
     if sum(stats.values()) == 0 and t - STATE.get("full_scan", 0.0) > 1800:
         STATE["full_scan"] = t
         await gamma.discover(1, closed=False, on_event=_on_open_event, window=(None, None))
@@ -186,9 +205,16 @@ def on_book(m: Tracked, t: float, bk0: dict, bk1: dict) -> list:
     """Обработка снимка стакана: путь цены, сигнал, исполнение. Возвращает события для уведомлений."""
     events: list = []
     bid0, ask0, bid1, ask1 = _eff(bk0, bk1)
-    m.last_book = {"t": t, "bid0": bid0, "ask0": ask0, "bid1": bid1, "ask1": ask1,
+    dec = 0 if (bid0 is not None and bid0 >= 0.995) else (1 if (bid1 is not None and bid1 >= 0.995) else None)
+    m.last_book = {"t": t, "bid0": bid0, "ask0": ask0, "bid1": bid1, "ask1": ask1, "decided": dec,
                    "bs0": (bk0 or {}).get("bid_sz"), "as0": (bk0 or {}).get("ask_sz"),
                    "bs1": (bk1 or {}).get("bid_sz"), "as1": (bk1 or {}).get("ask_sz")}
+    if dec is None:
+        m.decided = None
+    elif m.decided != dec:
+        m.decided, m.decided_since = dec, t
+    elif t >= m.start + 600 and t - m.decided_since >= 180:
+        mark_finished(m, "исход решён", t)            # 3 мин цена ≥0.995 — карта/матч сыгран, ждём итога
     if bid0 is None or ask0 is None or ask0 - bid0 > 0.10 or ask0 < bid0 - 0.02:
         return events
     mid0 = (bid0 + ask0) / 2.0
@@ -308,11 +334,17 @@ def snapshot_row(m: Tracked, t: float, bk0: dict, bk1: dict) -> tuple | None:
             g(bk1, "bid"), g(bk1, "ask"), g(bk1, "bid_sz"), g(bk1, "ask_sz"), g(bk0, "last"))
 
 
-def _ws_ended(m: Tracked) -> bool:
-    if not m.slug_ev:
-        return False
+def ws_row(m: Tracked) -> dict | None:
+    """Последний счёт матча из Sports WS: у киберспорта в сообщениях нет slug — связываем по gameId события."""
     from src import sports_ws
-    row = sports_ws.LAST.get(m.slug_ev)
+    for key in (m.ev_game_id, m.slug_ev):
+        if key and key in sports_ws.LAST:
+            return sports_ws.LAST[key]
+    return None
+
+
+def _ws_ended(m: Tracked) -> bool:
+    row = ws_row(m)
     return bool(row and row.get("ended"))
 
 

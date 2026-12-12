@@ -146,11 +146,16 @@ async def build(ws_seconds: float = 12.0) -> tuple[str, str]:
     if otoks:
         async def bk_raw():
             raw = await api.post(settings.CLOB_URL.rstrip("/") + "/books", [{"token_id": t} for t in otoks[:2]])
-            if isinstance(raw, list):
+            if isinstance(raw, list):                  # 5 лучших уровней: заявки на покупку — дороже, на продажу — дешевле
+                def px(lv):
+                    try:
+                        return float(lv.get("price"))
+                    except (TypeError, ValueError, AttributeError):
+                        return 0.0
                 for b in raw:
                     if isinstance(b, dict):
-                        b["bids"] = (b.get("bids") or [])[:5]
-                        b["asks"] = (b.get("asks") or [])[:5]
+                        b["bids"] = sorted(b.get("bids") or [], key=px, reverse=True)[:5]
+                        b["asks"] = sorted(b.get("asks") or [], key=px)[:5]
             return raw
         await _try(out, "books_raw", bk_raw())
         await _try(out, "books_parsed", clob.books(otoks[:2]))

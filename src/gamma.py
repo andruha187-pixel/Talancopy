@@ -150,7 +150,8 @@ async def _sources() -> list[tuple[str, str]]:
     return src
 
 
-async def discover(days: float, closed: bool, on_event, stop=None, window: tuple | None = None) -> dict:
+async def discover(days: float, closed: bool, on_event, stop=None, window: tuple | None = None,
+                   only_slug: bool = False) -> dict:
     """Проходит события по всем источникам; для каждого нового события вызывает await on_event(ev, источник).
     closed=True — закрытые матчи, начавшиеся за последние `days` дней;
     closed=False — открытые матчи с началом в окне window=(от, до) (None — без границы)."""
@@ -161,7 +162,10 @@ async def discover(days: float, closed: bool, on_event, stop=None, window: tuple
         tmin, tmax = window if window is not None else (None, None)
     seen: set = set()
     stats: dict = {}
-    for key, val in await _sources():
+    sources = await _sources()
+    if only_slug:
+        sources = [x for x in sources if x[0] == "tag_slug"] or sources
+    for key, val in sources:
         base = {key: val, "closed": "true" if closed else "false"}
         if tmin:
             base["start_time_min"] = iso(tmin)

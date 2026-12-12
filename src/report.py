@@ -169,6 +169,10 @@ def segments(res: A.Result) -> str:
         table("Рынок", A.group(main, kind_lbl, None, prm.stake)),
         table("Формат", A.group(main, lambda r: f"Bo{r['bo']}" if r["bo"] else "Bo?", None, prm.stake)),
         table("Объём рынка", A.group(main, A.b_vol, ["<$5k", "$5–20k", "$20–100k", "≥$100k"], prm.stake)),
+        table("Уровень турнира (1 — топ, 5 — низший)",
+              A.group(main, lambda r: f"уровень {r['tier']}" if r.get("tier") else "не указан",
+                      [f"уровень {k}" for k in range(1, 6)] + ["не указан"], prm.stake),
+              "На низших уровнях рынок тоньше и цена может «отставать» — но там же выше риск договорных матчей."),
         table("Турнир (топ-8 по числу входов)", A.group([r for r in main if r["league"] in leagues],
                                                         lambda r: r["league"], None, prm.stake)),
     ]
@@ -264,13 +268,13 @@ def _split(text: str, limit: int) -> list[str]:
     return parts
 
 
-ENTRY_FIELDS = ["cid", "title", "question", "game", "kind", "map_no", "bo", "league", "team", "side", "lo", "D",
-                "start", "te", "price", "P", "cost", "pay", "win", "pnl", "pre", "min_live", "max_live", "below_sec",
+ENTRY_FIELDS = ["cid", "title", "question", "game", "kind", "map_no", "bo", "league", "tier", "team", "side",
+                "lo", "D", "start", "te", "price", "P", "cost", "pay", "win", "pnl", "pre", "min_live", "max_live", "below_sec",
                 "n_cross", "rise60", "rise300", "mins", "age", "prior", "from_above", "at_start", "vol_live", "flow5",
                 "vol10", "vol_total", "to_end_min", "band_usd_after", "pending", "fill_ok", "min_after",
                 "sl85", "sl85_hit", "sl80", "sl80_hit", "sl70", "sl70_hit", "sl60", "sl60_hit", "sl50", "sl50_hit"]
-MARKET_FIELDS = ["cid", "title", "game", "kind", "map_no", "bo", "league", "start", "cap", "n", "pre0", "pay0",
-                 "volume_usd", "truncated", "out0", "out1"]
+MARKET_FIELDS = ["cid", "title", "game", "kind", "map_no", "bo", "league", "tier", "start", "cap", "n", "pre0",
+                 "pay0", "volume_usd", "truncated", "out0", "out1"]
 
 
 def write_csvs(res: A.Result, folder: str) -> list[str]:

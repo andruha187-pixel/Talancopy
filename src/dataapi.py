@@ -84,6 +84,8 @@ def trades_to_path(trades: list, cid: str | None = None) -> tuple[list, list, li
 
 async def fetch_price_history(token: str, start: int, end: int) -> tuple[list, list]:
     """Запасной путь: /v2/prices-history с шагом 60 с (свежие) или 300 с. Возвращает (t, p) по токену."""
+    if end <= start:                      # рынок закрыт раньше «начала» (перенос/отмена) — берём 2 дня до закрытия
+        start = end - 2 * 86400
     age_days = (now() - end) / 86400
     t_out, p_out = [], []
     for bucket in ((60, 300) if age_days < 6 else (300, 1800)):

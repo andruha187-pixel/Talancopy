@@ -100,7 +100,21 @@ def detect_bo(*texts) -> int | None:
     return None
 
 
+def _meta(ev: dict) -> dict:
+    md = ev.get("eventMetadata")
+    return md if isinstance(md, dict) else {}
+
+
+def tier_of(ev: dict) -> int | None:
+    """Уровень турнира из eventMetadata.leagueTier (1 — топ … 5 — низший)."""
+    v = str(_meta(ev).get("leagueTier") or "").strip()
+    return int(v) if v.isdigit() else None
+
+
 def league_of(ev: dict) -> str:
+    lg = str(_meta(ev).get("league") or "").strip()
+    if lg:
+        return lg[:48]
     title = str(ev.get("title") or "")
     if " - " in title:
         return title.rsplit(" - ", 1)[1].strip()[:48]
@@ -207,6 +221,8 @@ def event_row(ev: dict, source: str = "") -> dict:
         "closed": 1 if ev.get("closed") in (True, "true", "True") else 0,
         "tags": ",".join(str(t.get("slug") or "") for t in (ev.get("tags") or []) if isinstance(t, dict))[:300],
         "source": source,
+        "tier": tier_of(ev),
+        "game_id": str(ev.get("gameId") or ""),
     }
 
 

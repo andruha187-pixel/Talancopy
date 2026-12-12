@@ -117,33 +117,39 @@ def paper_text(since: float = 0.0) -> str:
 
 
 def _score(m) -> str:
-    row = sports_ws.LAST.get(m.slug_ev) if m.slug_ev else None
-    if not row:
+    row = live.ws_row(m)
+    sc = str((row or {}).get("score") or m.ev_score or "")
+    per = str((row or {}).get("period") or m.ev_period or "")
+    if not sc:
         return ""
-    sc = str(row.get("score") or "")
-    if "|" in sc:                                   # CS2: "000-000|1-0|Bo3" → счёт по картам
+    if "|" in sc:                                   # "13-2,13-8,NA|1-0|Bo3" → счёт по картам 1-0
         parts = sc.split("|")
         sc = parts[1] if len(parts) > 1 else sc
-    per = str(row.get("period") or "")
-    return f", счёт {sc}" + (f" (карта {per})" if per and "/" in per else "")
+    return f", по картам {sc}" + (f", карта {per}" if per and "/" in per else "")
 
 
 def live_text() -> str:
     t = now()
     ms = list(live.TRACK.values())
     playing = sorted([m for m in ms if t >= m.start and not m.finished], key=lambda m: -m.start)
-    with_book = [m for m in playing if (m.last_book or {}).get("ask0") is not None]
+    with_book = [m for m in playing if (m.last_book or {}).get("ask0") is not None
+                 and (m.last_book or {}).get("ask1") is not None]
     finished = [m for m in ms if m.finished]
     soon = [m for m in ms if t < m.start]
-    lines = [f"📡 <b>Идут сейчас: {len(playing)}</b> (со стаканом {len(with_book)}) · закончились, ждут итога: "
+    lines = [f"📡 <b>Идут сейчас: {len(playing)}</b> (с ценами {len(with_book)}) · сыграны, ждут итога: "
              f"{len(finished)} · скоро начнутся: {len(soon)}"]
     for m in playing[:15]:
         b = m.last_book or {}
         a0, a1 = b.get("ask0"), b.get("ask1")
-        if a0 is not None and a1 is not None:
+        if b.get("decided") is not None:
+            win = m.out0 if b["decided"] == 0 else m.out1
+            pr = f"решено: {esc(win)} {max(b.get('bid0') or 0, b.get('bid1') or 0):.3f}"
+        elif a0 is not None and a1 is not None:
             pr = f"{esc(m.out0)} {a0:.2f} / {esc(m.out1)} {a1:.2f}"
         elif b.get("empty"):
             pr = "стакан пуст"
+        elif b:
+            pr = "заявки только с одной стороны"
         else:
             pr = "стакан ещё не получен"
         state = " · сигнал был" if m.signaled else ""
@@ -151,8 +157,11 @@ def live_text() -> str:
     if len(playing) > 15:
         lines.append(f"… и ещё {len(playing) - 15}")
     if finished:
-        lines.append(f"\nЗакончились — стакана уже нет, ждём, когда Polymarket объявит итог (обычно 1–3 ч): "
-                     f"{len(finished)} рынков. Бумага по ним досчитается сама.")
+        why: dict = {}
+        for m in finished:
+            why[m.finished_why] = why.get(m.finished_why, 0) + 1
+        lines.append(f"\nСыграны — ждём, когда Polymarket объявит итог (обычно до 1–3 ч): {len(finished)} рынков ("
+                     + ", ".join(f"{esc(k)} — {v}" for k, v in why.items()) + "). Бумага по ним досчитается сама.")
     ws = sports_ws.STATE
     lines.append(f"\nСчёт (Sports WS): {'на связи' if ws['connected'] else 'нет связи'}, "
                  f"киберспорт-сообщений {ws['esports']}, записано {ws['written']}"
