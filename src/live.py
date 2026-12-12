@@ -72,6 +72,13 @@ class Tracked:
     last_key: tuple = ()
     closed: bool = False
     checked_close: float = 0.0
+    slug_ev: str = ""
+    finished: bool = False          # матч закончился (стакана нет / торги закрыты / счёт «ended») — ждём итога
+    finished_at: float = 0.0
+    finished_why: str = ""
+    empty_polls: int = 0
+    tried_alts: bool = False
+    last_recheck: float = 0.0
 
     def label(self) -> str:
         part = "матч" if self.kind == "match" else (f"карта {self.map_no}" if self.map_no else "карта")
@@ -79,10 +86,17 @@ class Tracked:
 
 
 def from_row(r: dict) -> Tracked:
+    toks = [r["tok0"], r["tok1"]] if (r["tok0"] or r["tok1"]) else [r["alt0"], r["alt1"]]
     return Tracked(cid=r["cid"], mid=r["mid"], event_id=r["event_id"], title=r.get("title") or r["question"],
                    game=r["game"], kind=r["kind"], map_no=r["map_no"], start=int(r["start_ts"]), out0=r["out0"],
-                   out1=r["out1"], toks=[r["tok0"], r["tok1"]], alts=[r["alt0"], r["alt1"]], delay=r["delay"] or 0,
-                   fee_rate=r["fee_rate"], fee_exp=r["fee_exp"])
+                   out1=r["out1"], toks=toks, alts=[r["alt0"], r["alt1"]], delay=r["delay"] or 0,
+                   fee_rate=r["fee_rate"], fee_exp=r["fee_exp"], slug_ev=r.get("slug_ev") or "")
+
+
+def mark_finished(m: Tracked, why: str, t: float | None = None) -> None:
+    if not m.finished:
+        m.finished, m.finished_at, m.finished_why = True, t or now(), why
+        m.checked_close = 0.0                     # итог проверим при ближайшем проходе
 
 
 # ---------------- поиск живых матчей ----------------
@@ -99,18 +113,35 @@ async def _on_open_event(ev: dict, source: str) -> None:
             continue
         if not (t - settings.LIVE_LOOKBACK_H * 3600 <= mr["start_ts"] <= t + settings.LIVE_LEAD_MIN * 60):
             continue
-        if not runtime_state.games_ok(mr["game"]) or not (mr["tok0"] or mr["alt0"]) or mr["cid"] in TRACK:
+        if mr["cid"] in TRACK:
+            tm = TRACK[mr["cid"]]
+            acc = m.get("acceptingOrders")
+            if acc is False and t > tm.start + 600:
+                mark_finished(tm, "торги закрыты")
+            continue
+        if not runtime_state.games_ok(mr["game"]) or not (mr["tok0"] or mr["alt0"]):
             continue
         if er is None:
             er = classify.event_row(ev, source)
             storage.upsert_event(er)
         storage.upsert_market(mr, kinds)
         mr["title"] = er["title"]
-        TRACK[mr["cid"]] = from_row(mr)
+        mr["slug_ev"] = er["slug"]
+        tm = from_row(mr)
+        if m.get("acceptingOrders") is False and t > tm.start + 600:
+            mark_finished(tm, "торги закрыты")
+        TRACK[mr["cid"]] = tm
 
 
 async def discovery_once() -> None:
-    await gamma.discover(1, closed=False, on_event=_on_open_event)
+    """Открытые матчи с началом в окне [сейчас − LOOKBACK_H; сейчас + LEAD_MIN]. Раз в 30 мин, если окно пустое,
+    — полный проход по открытым событиям (на случай, если у событий не заполнено время начала)."""
+    t = now()
+    win = (t - settings.LIVE_LOOKBACK_H * 3600, t + settings.LIVE_LEAD_MIN * 60)
+    stats = await gamma.discover(1, closed=False, on_event=_on_open_event, window=win)
+    if sum(stats.values()) == 0 and t - STATE.get("full_scan", 0.0) > 1800:
+        STATE["full_scan"] = t
+        await gamma.discover(1, closed=False, on_event=_on_open_event, window=(None, None))
     STATE["discovery"] = now()
 
 
@@ -277,9 +308,28 @@ def snapshot_row(m: Tracked, t: float, bk0: dict, bk1: dict) -> tuple | None:
             g(bk1, "bid"), g(bk1, "ask"), g(bk1, "bid_sz"), g(bk1, "ask_sz"), g(bk0, "last"))
 
 
+def _ws_ended(m: Tracked) -> bool:
+    if not m.slug_ev:
+        return False
+    from src import sports_ws
+    row = sports_ws.LAST.get(m.slug_ev)
+    return bool(row and row.get("ended"))
+
+
 async def poll_once() -> list:
     t = now()
-    active = [m for m in TRACK.values() if not m.closed and t >= m.start - 600]
+    for m in TRACK.values():
+        if not m.finished and t > m.start + 600 and _ws_ended(m):
+            mark_finished(m, "матч окончен (счёт)")
+    active = []
+    for m in TRACK.values():
+        if m.closed or t < m.start - 600:
+            continue
+        if m.finished:
+            if t - m.last_recheck < 300:
+                continue
+            m.last_recheck = t                    # раз в 5 мин: вдруг стакан вернулся
+        active.append(m)
     if not active:
         return []
     for m in active:
@@ -294,12 +344,18 @@ async def poll_once() -> list:
     rows, events = [], []
     for m in active:
         bk0, bk1 = books.get(m.toks[0]), books.get(m.toks[1])
-        if not bk0 and not bk1:
+        if clob.is_empty(bk0) and clob.is_empty(bk1):
             m.misses += 1
-            if m.misses >= 3 and any(m.alts) and m.toks != m.alts:
-                m.toks, m.misses = list(m.alts), 0            # v2-рынок: токены стакана в positionIds
+            m.empty_polls += 1
+            m.last_book = {"t": t, "empty": True}
+            if m.misses >= 3 and any(m.alts) and m.toks != m.alts and not m.tried_alts:
+                m.toks, m.misses, m.tried_alts = list(m.alts), 0, True   # v2-рынок: токены стакана в positionIds
+            elif t >= m.start + 1200 and m.empty_polls >= 20:
+                mark_finished(m, "стакан пуст")              # ~1 мин без единой заявки через 20+ мин после старта
             continue
-        m.misses = 0
+        m.misses = m.empty_polls = 0
+        if m.finished and m.finished_why == "стакан пуст":
+            m.finished = False                                  # стакан вернулся — следим дальше
         r = snapshot_row(m, t, bk0, bk1)
         if r:
             rows.append(r)
@@ -317,7 +373,8 @@ async def settle_once() -> list:
     for m in list(TRACK.values()):
         has_open = storage.q1("SELECT COUNT(*) n FROM paper WHERE cid=? AND status IN ('open','pending')",
                               (m.cid,))["n"]
-        if t < m.start + 20 * 60 or t - m.checked_close < (60 if has_open else 300):
+        every = 60 if (has_open or m.finished) else 300
+        if t < m.start + 20 * 60 or t - m.checked_close < every:
             continue
         m.checked_close = t
         try:

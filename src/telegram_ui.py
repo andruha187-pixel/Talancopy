@@ -63,13 +63,13 @@ def hist_line() -> str:
 
 
 def main_text() -> str:
-    live_n = sum(1 for m in live.TRACK.values() if now() >= m.start)
+    live_n = sum(1 for m in live.TRACK.values() if now() >= m.start and not m.finished)
     open_n = storage.q1("SELECT COUNT(*) n FROM paper WHERE status IN ('open','pending')")["n"]
     all_n = storage.q1("SELECT COUNT(*) n FROM paper")["n"]
     return "\n".join([
         "🎮 <b>Киберспорт: исследование</b> (только данные и бумага — денег не трогает)",
         esc(hist_line()),
-        f"В игре сейчас: {live_n} рынков (слежу за {len(live.TRACK)}); бумага: открыто {open_n}, всего {all_n}.",
+        f"Идут сейчас: {live_n} рынков (слежу за {len(live.TRACK)}); бумага: открыто {open_n}, всего {all_n}.",
         esc(rule_line()),
     ])
 
@@ -116,21 +116,43 @@ def paper_text(since: float = 0.0) -> str:
     return "\n".join(lines)
 
 
+def _score(m) -> str:
+    row = sports_ws.LAST.get(m.slug_ev) if m.slug_ev else None
+    if not row:
+        return ""
+    sc = str(row.get("score") or "")
+    if "|" in sc:                                   # CS2: "000-000|1-0|Bo3" → счёт по картам
+        parts = sc.split("|")
+        sc = parts[1] if len(parts) > 1 else sc
+    per = str(row.get("period") or "")
+    return f", счёт {sc}" + (f" (карта {per})" if per and "/" in per else "")
+
+
 def live_text() -> str:
     t = now()
-    ms = sorted(live.TRACK.values(), key=lambda m: m.start)
-    started = [m for m in ms if t >= m.start]
+    ms = list(live.TRACK.values())
+    playing = sorted([m for m in ms if t >= m.start and not m.finished], key=lambda m: -m.start)
+    with_book = [m for m in playing if (m.last_book or {}).get("ask0") is not None]
+    finished = [m for m in ms if m.finished]
     soon = [m for m in ms if t < m.start]
-    lines = [f"📡 <b>В игре: {len(started)}</b>, скоро начнутся: {len(soon)}"]
-    for m in started[:15]:
+    lines = [f"📡 <b>Идут сейчас: {len(playing)}</b> (со стаканом {len(with_book)}) · закончились, ждут итога: "
+             f"{len(finished)} · скоро начнутся: {len(soon)}"]
+    for m in playing[:15]:
         b = m.last_book or {}
         a0, a1 = b.get("ask0"), b.get("ask1")
-        pr = (f"{esc(m.out0)} {a0:.2f} / {esc(m.out1)} {a1:.2f}" if a0 is not None and a1 is not None
-              else "стакана нет")
+        if a0 is not None and a1 is not None:
+            pr = f"{esc(m.out0)} {a0:.2f} / {esc(m.out1)} {a1:.2f}"
+        elif b.get("empty"):
+            pr = "стакан пуст"
+        else:
+            pr = "стакан ещё не получен"
         state = " · сигнал был" if m.signaled else ""
-        lines.append(f"• {esc(m.label()[:60])}: {pr} (идёт {int((t - m.start) / 60)} мин){state}")
-    if len(started) > 15:
-        lines.append(f"… и ещё {len(started) - 15}")
+        lines.append(f"• {esc(m.label()[:60])}: {pr} (идёт {int((t - m.start) / 60)} мин{esc(_score(m))}){state}")
+    if len(playing) > 15:
+        lines.append(f"… и ещё {len(playing) - 15}")
+    if finished:
+        lines.append(f"\nЗакончились — стакана уже нет, ждём, когда Polymarket объявит итог (обычно 1–3 ч): "
+                     f"{len(finished)} рынков. Бумага по ним досчитается сама.")
     ws = sports_ws.STATE
     lines.append(f"\nСчёт (Sports WS): {'на связи' if ws['connected'] else 'нет связи'}, "
                  f"киберспорт-сообщений {ws['esports']}, записано {ws['written']}"
@@ -500,6 +522,9 @@ def startup_text() -> str:
     if first and settings.AUTO_BACKFILL:
         lines.append(f"Начинаю загрузку истории за {settings.BACKFILL_DAYS} дн. — от свежих матчей к старым. "
                      "Отчёт можно смотреть уже через 10–20 минут, полная загрузка — несколько часов.")
+    elif backfill.needs_full_pass():
+        lines.append(f"В базе {ok} рынков. Обновил поиск матчей — заново прохожу {settings.BACKFILL_DAYS} дн. "
+                     "и догружаю пропущенные (уже загруженные не трогаю).")
     else:
         lines.append(f"В базе {ok} рынков для анализа.")
     lines.append("Меню: /menu · отчёт: /report · проверка связи: /ping")

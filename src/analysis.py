@@ -316,8 +316,7 @@ def _fill_ok(T: list, R: list, ent: dict, hi: float) -> int:
 def compact_record(row, ent: dict, prm: Params, T: list, R: list) -> dict:
     """Вход варианта правила — только то, что нужно для итогов."""
     pay = row["pay0"] if ent["s"] == 0 else row["pay1"]
-    rate = row["fee_rate"] if row["fee_rate"] not in (None, 0) else prm.fee_rate
-    P, c = cost(ent["price"], prm.slip, rate, row["fee_exp"])
+    P, c = cost(ent["price"], prm.slip, prm.fee_rate)
     return {"pay": pay, "P": P, "cost": c, "pnl": (pay / c - 1.0) if c > 0 else 0.0,
             "fill_ok": _fill_ok(T, R, ent, prm.hi)}
 
@@ -326,8 +325,10 @@ def entry_record(row, ent: dict, feats: dict, prm: Params, lo: float, D: int, st
                  vol_total: float, T: list, R: list, U: list) -> dict:
     s = ent["s"]
     pay = row["pay0"] if s == 0 else row["pay1"]
-    rate = row["fee_rate"] if row["fee_rate"] not in (None, 0) else prm.fee_rate
-    P, c = cost(ent["price"], prm.slip, rate, row["fee_exp"])
+    # комиссия — текущая для новых рынков (sports_fees_v3: 0.05), а не та, что была у старого рынка (v2: 0.03):
+    # проверяем, сработает ли правило сейчас
+    rate = prm.fee_rate
+    P, c = cost(ent["price"], prm.slip, rate)
     pnl = (pay / c - 1.0) if c > 0 else 0.0
     # сколько $ прошло по цене в коридоре после входа — грубая оценка ёмкости (смотрит в будущее, только для справки)
     ie = bisect_right(T, ent["te"])

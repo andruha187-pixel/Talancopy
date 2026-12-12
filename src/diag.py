@@ -42,7 +42,7 @@ async def _try(out: dict, key: str, coro):
         out[key] = {"error": f"{type(exc).__name__}: {exc}"[:500]}
 
 
-async def build() -> tuple[str, str]:
+async def build(ws_seconds: float = 12.0) -> tuple[str, str]:
     out: dict = {"ts": time.time(), "settings": {"tag_slug": settings.ESPORTS_TAG_SLUG,
                                                  "codes": settings.ESPORTS_CODES}}
     lines = ["🩺 Диагностика API"]
@@ -60,38 +60,52 @@ async def build() -> tuple[str, str]:
                  f"/sports: {sp['error'][:200]}")
 
     async def events(closed: str):
-        url = settings.GAMMA_URL.rstrip("/") + "/events"
-        base = {"tag_slug": settings.ESPORTS_TAG_SLUG, "closed": closed, "limit": 5}
-        if closed == "true":                    # свежие закрытые (фильтр даты может не приниматься — тогда без него)
-            try:
-                return await api.get(url, dict(base, end_date_min=iso(time.time() - 5 * 86400)))
-            except Exception:  # noqa: BLE001
-                pass
-        return await api.get(url, base)
-    await _try(out, "events_closed_raw", events("true"))
-    await _try(out, "events_open_raw", events("false"))
-    for key in ("events_closed_raw", "events_open_raw"):
-        v = out[key]
-        if isinstance(v, list):
-            out[key] = [_trim_event(e) for e in v[:3] if isinstance(e, dict)]
-            kinds: dict = {}
-            keys: set = set()
-            for e in v:
-                for m in (e.get("markets") or []) if isinstance(e, dict) else []:
-                    if isinstance(m, dict):
-                        kinds[classify.classify_market(m)[0]] = kinds.get(classify.classify_market(m)[0], 0) + 1
-                        keys |= set(m.keys())
-            out[key + "_kinds"] = kinds
-            out[key + "_market_keys"] = sorted(keys)
-            lines.append(f"{key}: событий {len(v)}, типы рынков {kinds}")
+        """Реальные матчи: курсорная выдача с окном по времени начала (закрытые — за 2 дня, открытые — ±6 ч)."""
+        t = time.time()
+        params = {"tag_slug": settings.ESPORTS_TAG_SLUG, "closed": closed, "limit": 20}
+        if closed == "true":
+            params.update(start_time_min=iso(t - 2 * 86400), start_time_max=iso(t - 3 * 3600))
         else:
-            lines.append(f"{key}: {str(v)[:200]}")
+            params.update(start_time_min=iso(t - 6 * 3600), start_time_max=iso(t + 6 * 3600))
+        data = await api.get(settings.GAMMA_URL.rstrip("/") + "/events/keyset", params)
+        evs = data.get("events") if isinstance(data, dict) else data
+        return {"n": len(evs or []), "has_next_cursor": bool(isinstance(data, dict) and data.get("next_cursor")),
+                "events": evs or []}
+
+    raw_events: dict = {}
+    for closed, key in (("true", "events_closed"), ("false", "events_open")):
+        await _try(out, key, events(closed))
+        v = out[key]
+        if "error" in v:
+            lines.append(f"{key}: {str(v['error'])[:200]}")
+            continue
+        evs = [e for e in v["events"] if isinstance(e, dict)]
+        raw_events[key] = evs
+        kinds: dict = {}
+        keys: set = set()
+        titles = []
+        for e in evs:
+            ks = {}
+            for m in e.get("markets") or []:
+                if isinstance(m, dict):
+                    k = classify.classify_market(m)[0]
+                    kinds[k] = kinds.get(k, 0) + 1
+                    ks[k] = ks.get(k, 0) + 1
+                    keys |= set(m.keys())
+            titles.append({"title": e.get("title"), "slug": e.get("slug"), "startTime": e.get("startTime"),
+                           "game": classify.detect_game(e.get("slug"), e.get("title"), e.get("tags")), "kinds": ks})
+        # одно событие-матч целиком (рынки: вопрос, группа, тип, исходы, цены, время, задержка, комиссия)
+        full = next((e for e in evs if any(classify.classify_market(m)[0] in ("match", "map")
+                                           for m in e.get("markets") or [] if isinstance(m, dict))), None)
+        out[key] = {"n": v["n"], "has_next_cursor": v["has_next_cursor"], "titles": titles[:20], "kinds": kinds,
+                    "market_keys": sorted(keys), "match_event": _trim_event(full, 40) if full else None}
+        lines.append(f"{key}: событий {v['n']}, типы рынков {kinds}")
 
     # сделки и история цены одного закрытого рынка «матч»
     cid = tok = None
-    for e in out.get("events_closed_raw") or []:
+    for e in raw_events.get("events_closed") or []:
         for m in e.get("markets") or []:
-            if classify.classify_market(m)[0] in ("match", "map") and m.get("conditionId"):
+            if classify.classify_market(m)[0] == "match" and m.get("conditionId"):
                 cid = m.get("conditionId")
                 toks = parse_list(m.get("clobTokenIds")) or parse_list(m.get("positionIds"))
                 tok = str(toks[0]) if toks else None
@@ -100,31 +114,30 @@ async def build() -> tuple[str, str]:
             break
     if cid:
         async def trades():
-            raw = await api.get(settings.DATA_URL.rstrip("/") + "/v2/trades",
-                                {"condition": cid, "limit": 5, "taker_only": "true"})
-            return raw
+            return await api.get(settings.DATA_URL.rstrip("/") + "/v2/trades",
+                                 {"condition": cid, "limit": 5, "taker_only": "true"})
         await _try(out, "trades_raw", trades())
 
         async def path():
             tr, trunc = await dataapi.fetch_trades(cid, max_pages=5)
             t, p, u, f = dataapi.trades_to_path(tr, cid)
-            return {"n_trades": len(tr), "truncated": trunc, "first": list(zip(t[:5], p[:5])),
+            return {"cid": cid, "n_trades": len(tr), "truncated": trunc, "first": list(zip(t[:5], p[:5])),
                     "last": list(zip(t[-5:], p[-5:]))}
         await _try(out, "trades_path", path())
-        lines.append(f"сделки {cid[:12]}…: {str(out.get('trades_path'))[:200]}")
+        lines.append(f"сделки матча: {str(out.get('trades_path'))[:200]}")
         if tok:
             async def ph():
                 return await api.get(settings.DATA_URL.rstrip("/") + "/v2/prices-history",
                                      {"token_id": tok, "interval": "1w", "bucket_seconds": 300, "limit": 5})
             await _try(out, "prices_history_raw", ph())
     else:
-        lines.append("закрытых рынков «матч/карта» в образце нет")
+        lines.append("закрытых рынков «матч» за 2 дня в выдаче нет")
 
-    # стакан одного открытого рынка
+    # стакан одного открытого рынка «матч/карта»
     otoks = []
-    for e in out.get("events_open_raw") or []:
+    for e in raw_events.get("events_open") or []:
         for m in e.get("markets") or []:
-            if classify.classify_market(m)[0] in ("match", "map"):
+            if isinstance(m, dict) and classify.classify_market(m)[0] in ("match", "map"):
                 otoks = [str(x) for x in (parse_list(m.get("clobTokenIds")) or parse_list(m.get("positionIds")))]
                 if otoks:
                     break
@@ -148,7 +161,7 @@ async def build() -> tuple[str, str]:
         import websockets
         msgs = []
         async with websockets.connect(settings.SPORTS_WS_URL, ping_interval=None, close_timeout=3) as ws:
-            end = time.time() + 8
+            end = time.time() + ws_seconds
             while time.time() < end and len(msgs) < 6:
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=max(0.1, end - time.time()))
@@ -158,11 +171,18 @@ async def build() -> tuple[str, str]:
                 if txt.strip().lower() == "ping":
                     await ws.send("pong")
                     continue
-                msgs.append(txt[:600])
+                low = txt.lower()
+                if any(f'"leagueabbreviation":"{c}"' in low or f'"slug":"{c}-' in low for c in settings.ESPORTS_CODES):
+                    msgs.append(txt[:600])
         return msgs
-    await _try(out, "sports_ws_sample", asyncio.wait_for(ws_sample(), timeout=20))
+    if ws_seconds > 0:
+        await _try(out, "sports_ws_sample", asyncio.wait_for(ws_sample(), timeout=ws_seconds + 8))
+    else:
+        out["sports_ws_sample"] = []
     lines.append(f"Sports WS: {len(out['sports_ws_sample']) if isinstance(out['sports_ws_sample'], list) else out['sports_ws_sample']} сообщ.")
 
+    out["paging"] = gamma.LAST.get("paging")
+    out["gamma_sources"] = gamma.LAST.get("sources")
     out["db_counts"] = storage.counts()
     out["api"] = {"calls": api.calls, "errors": api.errors, "last_error": api.last_error}
     os.makedirs(settings.EXPORT_DIR, exist_ok=True)

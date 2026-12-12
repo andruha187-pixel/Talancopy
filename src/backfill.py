@@ -125,9 +125,17 @@ def done_text() -> str:
             "Жми «📈 Отчёт».")
 
 
+DISCOVER_V = 2      # v2: курсорная выдача /events/keyset — старый поиск упирался в предел offset и мог пропустить матчи
+
+
+def needs_full_pass() -> bool:
+    return settings.AUTO_BACKFILL and (not storage.kv_get("backfill_first_done")
+                                       or int(storage.kv_get("discover_v") or 1) < DISCOVER_V)
+
+
 async def run_forever() -> None:
     ev = _event()
-    if settings.AUTO_BACKFILL and not storage.kv_get("backfill_first_done"):
+    if needs_full_pass():
         request(settings.BACKFILL_DAYS)
     while True:
         try:
@@ -137,6 +145,8 @@ async def run_forever() -> None:
             _req_days.clear()
             await run_backfill(days)
             storage.kv_set("backfill_first_done", True)
+            if days >= settings.BACKFILL_DAYS:
+                storage.kv_set("discover_v", DISCOVER_V)
         except asyncio.TimeoutError:
             await run_backfill(3, quiet=True)          # дозагрузка свежих матчей
         except asyncio.CancelledError:
