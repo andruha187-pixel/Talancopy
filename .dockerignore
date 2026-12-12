@@ -1,11 +1,7 @@
 .env
 .git
-.gitignore
-__pycache__/
+__pycache__
 *.pyc
-.venv/
-venv/
-data/*.db
-logs/*.log
-.DS_Store
-README.md
+data
+tests
+.pytest_cache
