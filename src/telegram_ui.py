@@ -31,7 +31,18 @@ KINDS_TXT = {"match,map": "матч + карты", "match": "только мат
 def params() -> A.Params:
     return A.Params(lo=float(runtime_state.get("band_lo")), hi=float(runtime_state.get("band_hi")),
                     D=int(runtime_state.get("confirm_sec")), slip=settings.SLIP, fee_rate=settings.FEE_RATE,
-                    settle=settings.SETTLE_PRICE, stake=float(runtime_state.get("stake")))
+                    settle=settings.SETTLE_PRICE, stake=float(runtime_state.get("stake")),
+                    early_lo=settings.EARLY_PRE_LO, early_hi=settings.EARLY_PRE_HI,
+                    early_win=int(settings.EARLY_WINDOW_MIN * 60),
+                    early_rises=tuple((code, rise) for code, _, rise in live.early_rules()))
+
+
+def early_line() -> str:
+    if not settings.EARLY_ON:
+        return "Рывок фаворита (F/G): выключен."
+    rs = live.early_rules()
+    return (f"Рывок фаворита (F/G): до матча {settings.EARLY_PRE_LO:.2f}–{settings.EARLY_PRE_HI:.2f}, "
+            f"в первые {settings.EARLY_WINDOW_MIN:g} мин вырос на " + " / ".join(f"+{r:.2f}" for _, _, r in rs) + ".")
 
 
 def rule_line() -> str:
@@ -71,6 +82,7 @@ def main_text() -> str:
         esc(hist_line()),
         f"Идут сейчас: {live_n} рынков (слежу за {len(live.TRACK)}); бумага: открыто {open_n}, всего {all_n}.",
         esc(rule_line()),
+        esc(early_line()),
     ])
 
 
@@ -100,19 +112,38 @@ def paper_text(since: float = 0.0) -> str:
         lines.append(f"<b>{r['rule']}</b> {esc(r['name'])}: сделок {done} — ✅{r['won']} ❌{r['lost']}"
                      + (f" ↩️{r['void']}" if r["void"] else "")
                      + f", открыто {r['open']}, упущено {r['missed']} · итог {money(r['pnl'])}{roi}{avg}")
+    early = sorted(live.early_codes())
+    ph = ",".join("?" * len(early))
+    marks = {"won": "✅", "lost": "❌", "void": "↩️", "missed": "⏭", "open": "⏳", "pending": "⏳"}
+
+    def entry_line(r, others: list) -> str:
+        pr = f"{r['price']:.3f}" if r["price"] else "—"
+        pnl = f" {money(r['pnl'])}" if r["pnl"] is not None else ""
+        kind = {"match": "матч", "map": "карта"}.get(r["kind"] or "", r["kind"] or "")
+        return (f"• {msk(r['t_signal'])} {esc(r['game'])} {kind} {esc((r['title'] or '')[:40])} — "
+                f"{esc(r['team'])} {pr} {marks.get(r['status'], '·')}{pnl}"
+                + (f" [{','.join(others)}]" if others else ""))
+
     rows = storage.q("SELECT * FROM paper WHERE rule='A' ORDER BY t_signal DESC LIMIT 8")
     if rows:
         lines.append("\nПоследние входы (правило A; в скобках — какие ещё правила совпали):")
         for r in rows:
-            others = [x["rule"] for x in storage.q("SELECT rule FROM paper WHERE cid=? AND rule!='A'", (r["cid"],))]
-            mark = {"won": "✅", "lost": "❌", "void": "↩️", "missed": "⏭", "open": "⏳", "pending": "⏳"}.get(
-                r["status"], "·")
-            pr = f"{r['price']:.3f}" if r["price"] else "—"
-            pnl = f" {money(r['pnl'])}" if r["pnl"] is not None else ""
-            lines.append(f"• {msk(r['t_signal'])} {esc(r['game'])} {esc((r['title'] or '')[:40])} — "
-                         f"{esc(r['team'])} {pr} {mark}{pnl}" + (f" [{','.join(others)}]" if others else ""))
+            others = [x["rule"] for x in storage.q(
+                f"SELECT rule FROM paper WHERE cid=? AND rule!='A' AND rule NOT IN ({ph}) ORDER BY rule",
+                (r["cid"], *early))]
+            lines.append(entry_line(r, others))
+    rows = storage.q(f"SELECT * FROM paper WHERE rule IN ({ph}) ORDER BY t_signal DESC, rule LIMIT 20", tuple(early))
+    if rows:
+        lines.append("\nПоследние входы «рывок фаворита» (F/G — отдельный вход в начале матча):")
+        groups: dict = {}
+        for r in rows:                              # F и G в один момент — один вход, одной строкой
+            groups.setdefault((r["cid"], r["t_signal"]), []).append(r)
+        for rs in list(groups.values())[:5]:
+            lines.append(entry_line(rs[0], [x["rule"] for x in rs]))
     lines.append("\n<i>A — все входы, B — ни разу ниже соперника (твоя гипотеза), C — B без рывка, "
-                 "D — B и фаворит до матча ≥0.65, E — камбэк (для сравнения).</i>")
+                 "D — B и фаворит до матча ≥0.65, E — камбэк (для сравнения). "
+                 f"F/G — фаворит до матча {settings.EARLY_PRE_LO:.2f}–{settings.EARLY_PRE_HI:.2f} рванул вверх "
+                 f"в первые {settings.EARLY_WINDOW_MIN:g} мин: покупаем его сразу (архив: F ≈ +2.6%, G ≈ +1.4%).</i>")
     return "\n".join(lines)
 
 

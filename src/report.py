@@ -241,10 +241,33 @@ def capacity(res: A.Result) -> str:
             "Это грубая оценка: сколько можно было бы купить, не двигая цену.")
 
 
+def early_surge(res: A.Result) -> str:
+    """Правила F/G на истории: фаворит до матча в коридоре рванул вверх в первые минуты → покупаем его сразу."""
+    prm = res.params
+    if not prm.early_rises:
+        return ""
+    rows = []
+    for code, rise in prm.early_rises:
+        recs = [r for r in res.early if r["rule"] == code]
+        if not recs:
+            continue
+        h1, h2 = A.halves(recs)
+        rows.append((f"{code} +{rise:.2f} все", A.summarize(recs, prm.stake)))
+        if h1 and h2:
+            rows += [(f"{code} 1-я половина", A.summarize(h1, prm.stake)),
+                     (f"{code} 2-я половина", A.summarize(h2, prm.stake))]
+    if not rows:
+        return ""
+    note = (f"Фаворит до матча {prm.early_lo:.2f}–{prm.early_hi:.2f}; в первые {prm.early_win // 60} мин от начала "
+            f"по расписанию его цена выросла на порог → покупаем по ней +{prm.slip * 100:.0f}¢ и комиссия, держим "
+            "до конца. Только матч целиком и 1-я карта. На бумаге — те же F и G.")
+    return table("🚀 Рывок фаворита в начале (F, G)", rows, note)
+
+
 def build(res: A.Result) -> list[str]:
     """Отчёт кусками ≤ 3900 символов (лимит Telegram 4096)."""
     blocks = [overview(res), speed_and_threshold(res), user_hypothesis(res), my_hypotheses(res), segments(res),
-              stability(res), stoploss(res), capacity(res)]
+              stability(res), early_surge(res), stoploss(res), capacity(res)]
     out: list[str] = []
     for b in blocks:
         if not b:
@@ -275,6 +298,8 @@ ENTRY_FIELDS = ["cid", "title", "question", "game", "kind", "map_no", "bo", "lea
                 "sl85", "sl85_hit", "sl80", "sl80_hit", "sl70", "sl70_hit", "sl60", "sl60_hit", "sl50", "sl50_hit"]
 MARKET_FIELDS = ["cid", "title", "game", "kind", "map_no", "bo", "league", "tier", "start", "cap", "n", "pre0",
                  "pay0", "volume_usd", "truncated", "out0", "out1"]
+EARLY_FIELDS = ["rule", "cid", "title", "game", "kind", "map_no", "team", "side", "start", "te", "mins", "pre", "rise",
+                "price", "P", "cost", "pay", "win", "pnl"]
 
 
 def write_csvs(res: A.Result, folder: str) -> list[str]:
@@ -307,4 +332,12 @@ def write_csvs(res: A.Result, folder: str) -> list[str]:
         for m in res.markets:
             w.writerow(m)
     paths.append(p2)
+    if res.early:
+        p4 = os.path.join(folder, f"esports_early_{stamp}.csv")
+        with open(p4, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=EARLY_FIELDS, extrasaction="ignore")
+            w.writeheader()
+            for r in res.early:
+                w.writerow(r)
+        paths.append(p4)
     return paths

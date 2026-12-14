@@ -11,6 +11,10 @@
   • платим цену + запас (спред/проскальзывание) + комиссию тейкера rate·p·(1−p) за акцию;
   • один вход на рынок.
 Признаки для гипотез считаются только по данным до момента входа.
+
+Отдельно — «ранний рывок фаворита» (правила F и G): фаворит до матча 0.65–0.80, в первые 30 мин его цена
+выросла на +0.10 (F) / +0.15 (G) → покупаем по этой цене + запас + комиссия и держим до конца.
+Та же функция порога (early_thr) и цены до матча (early_pre) используется на бумаге в живых матчах.
 """
 from __future__ import annotations
 import math
@@ -32,6 +36,10 @@ class Params:
     fee_rate: float = 0.05
     settle: float = 0.99
     stake: float = 100.0
+    early_lo: float = 0.65               # ранний рывок (F/G): фаворит до матча от…
+    early_hi: float = 0.80               # …и ниже этого
+    early_win: int = 1800                # рывок — в первые N секунд от начала по расписанию
+    early_rises: tuple = (("F", 0.10), ("G", 0.15))
 
 
 # ---------------- путь цены ----------------
@@ -239,6 +247,64 @@ def cost(price: float, slip: float, rate: float, expo: float | None = None) -> t
     return P, P + fee
 
 
+# ---------------- ранний рывок фаворита (правила F, G) ----------------
+EARLY_CAP = 0.97                 # порог рывка не выше этого (фаворит 0.80+ всё равно вне коридора)
+EARLY_PRE_AGE = 6 * 3600         # цена до матча — не старше 6 ч до начала
+
+
+def early_kind_ok(kind: str, map_no) -> bool:
+    """Только «матч целиком» и 1-я карта: у 2-й и дальше карт начало по расписанию — это начало всего матча."""
+    return kind == "match" or (kind == "map" and map_no in (1, None))
+
+
+def early_pre(T: list, R: list, start: int) -> tuple | None:
+    """(сторона фаворита, его цена до матча, индекс первой точки после начала) — по последней точке пути до начала.
+    None — если до начала точек нет или последняя старше 6 ч."""
+    i0 = bisect_left(T, start)
+    if i0 == 0 or start - T[i0 - 1] > EARLY_PRE_AGE:
+        return None
+    p0 = R[i0 - 1]
+    s = 0 if p0 >= 0.5 else 1
+    return s, (p0 if s == 0 else 1.0 - p0), i0
+
+
+def early_thr(pre: float, rise: float) -> float:
+    return min(pre + rise, EARLY_CAP)
+
+
+def early_entries(row, T: list, R: list, start: int, prm: Params) -> list[dict]:
+    """Входы правил F/G на истории: первая точка в окне, где цена фаворита ≥ порога. Рынки, где в первый час после
+    начала меньше 5 сделок, пропускаем — по ним рывок не виден (так же считали в разборе архива)."""
+    if not early_kind_ok(row["kind"], row["map_no"]):
+        return []
+    ep = early_pre(T, R, start)
+    if ep is None:
+        return []
+    s, pre, i0 = ep
+    if not (prm.early_lo - EPS <= pre < prm.early_hi - EPS):
+        return []
+    if bisect_right(T, start + 3600) - i0 < 5:
+        return []
+    pay = row["pay0"] if s == 0 else row["pay1"]
+    out = []
+    for code, rise in prm.early_rises:
+        thr = early_thr(pre, rise)
+        for k in range(i0, len(T)):
+            if T[k] - start > prm.early_win:
+                break
+            q = _q(R, k, s)
+            if q >= thr - EPS:
+                P, c = cost(q, prm.slip, prm.fee_rate)
+                out.append({"rule": code, "cid": row["cid"], "title": row["ev_title"] or row["question"],
+                            "game": row["game"], "kind": row["kind"], "map_no": row["map_no"],
+                            "team": row["out0"] if s == 0 else row["out1"], "side": s, "start": start, "te": T[k],
+                            "mins": round((T[k] - start) / 60.0, 1), "pre": round(pre, 4), "rise": rise,
+                            "price": round(q, 4), "P": round(P, 4), "cost": round(c, 5), "pay": pay,
+                            "win": 1 if pay >= 0.999 else 0, "pnl": round((pay / c - 1.0) if c > 0 else 0.0, 5)})
+                break
+    return out
+
+
 class Acc:
     """Итоги варианта правила без хранения самих входов (экономим память: вариантов ~10, рынков — десятки тысяч)."""
     __slots__ = ("n", "w", "l", "sp", "sc", "spnl", "fill")
@@ -272,6 +338,7 @@ class Result:
     entries: list = field(default_factory=list)     # входы основного правила — со всеми признаками
     acc: dict = field(default_factory=dict)         # (lo, D) → Acc — итоги вариантов (задержка, порог)
     markets: list = field(default_factory=list)     # сводка по рынкам
+    early: list = field(default_factory=list)       # входы правил F/G (ранний рывок фаворита)
     skipped: dict = field(default_factory=dict)
     n_markets: int = 0
 
@@ -401,6 +468,7 @@ def analyze_market(row, path, truncated: bool, prm: Params, d_list=D_LIST, lo_li
     if truncated and T[0] > start - 600:
         return None, {}, "история обрезана"        # лента от новых к старым не догружена до начала матча
     mrec = market_record(row, T, R, U, start, cap, truncated)
+    mrec["early"] = early_entries(row, T, R, start, prm)      # run() забирает их в Result.early
     vol_total = mrec["volume_usd"]
     combos = {(prm.lo, D) for D in d_list} | {(lo, prm.D) for lo in lo_list if lo < prm.hi}
     out: dict = {}
@@ -435,6 +503,7 @@ def run(prm: Params, kinds=("match", "map"), game_ok=None, d_list=D_LIST, lo_lis
         if why:
             res.skipped[why] = res.skipped.get(why, 0) + 1
             continue
+        res.early.extend(mrec.pop("early", None) or [])
         res.markets.append(mrec)
         for key, rec in ents.items():
             if key == res.key:
@@ -444,6 +513,7 @@ def run(prm: Params, kinds=("match", "map"), game_ok=None, d_list=D_LIST, lo_lis
         if progress and k % 500 == 0:
             progress(k)
     res.entries.sort(key=lambda r: r["te"])
+    res.early.sort(key=lambda r: r["te"])
     return res
 
 

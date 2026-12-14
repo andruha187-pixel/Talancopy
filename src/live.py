@@ -5,6 +5,11 @@
 сигнал, если лучшая цена покупки (ask) ≤ верхней границы. «Исполнение» — по ask через задержку рынка
 (secondsDelay у спорта) + своя реакция: если к тому моменту ask ушёл выше границы+1¢ — сделка «упущена».
 Признаки (минимум в игре, цена до матча, рывок…) — те же функции, что в отчёте.
+
+Правила F и G — отдельный сигнал «ранний рывок фаворита»: фаворит до матча 0.65–0.80 (последняя цена перед
+началом по расписанию), в первые 30 мин середина его цены выросла на +0.10 (F) / +0.15 (G) → покупаем по ask
+через ту же задержку. Своё состояние и своё исполнение — основному сигналу (A–E) не мешают и от него не зависят.
+Если рывок случился, пока бот не видел матч (перезапуск), — вход пропускаем: момент упущен.
 """
 from __future__ import annotations
 import asyncio
@@ -30,7 +35,20 @@ RULES = [
 ]
 RULE_NAMES = {code: name for code, name, _ in RULES}
 
-STATE: dict = {"discovery": 0.0, "polls": 0, "last_poll": 0.0, "errors": 0, "last_error": "", "signals": 0}
+
+def early_rules() -> list[tuple[str, str, float]]:
+    """Правила раннего рывка: (код, название, рост цены фаворита). Пороги — из настроек."""
+    w, lo, hi = settings.EARLY_WINDOW_MIN, settings.EARLY_PRE_LO, settings.EARLY_PRE_HI
+    return [(code, f"рывок фаворита +{rise:.2f} за {w:g} мин (до матча {lo:.2f}–{hi:.2f})", rise)
+            for code, rise in (("F", settings.EARLY_RISE_F), ("G", settings.EARLY_RISE_G))]
+
+
+def early_codes() -> set:
+    return {code for code, _, _ in early_rules()}
+
+
+STATE: dict = {"discovery": 0.0, "polls": 0, "last_poll": 0.0, "errors": 0, "last_error": "", "signals": 0,
+               "signals_early": 0}
 TRACK: dict = {}
 notify = None            # ставит main
 
@@ -66,6 +84,8 @@ class Tracked:
     live_seen: bool = False
     signaled: bool = False
     pending: dict | None = None
+    early: dict | None = None             # ранний рывок (F/G): {"s", "pre", "done": {коды}, "skip": причина}
+    early_pending: list = field(default_factory=list)
     misses: int = 0
     last_book: dict = field(default_factory=dict)
     last_write: float = 0.0
@@ -219,6 +239,7 @@ def on_book(m: Tracked, t: float, bk0: dict, bk1: dict) -> list:
         return events
     mid0 = (bid0 + ask0) / 2.0
     ti = int(t)
+    appended = False
     if not m.R or abs(m.R[-1] - mid0) > 1e-9:
         if m.T and ti < m.T[-1]:
             ti = m.T[-1]
@@ -226,11 +247,18 @@ def on_book(m: Tracked, t: float, bk0: dict, bk1: dict) -> list:
         m.R.append(mid0)
         m.U.append(0.0)
         m.S.append(0.0)
+        appended = True
     if t < m.start or not m.inited:
         return events                             # до старта и пока не загружена история — только путь цены
     # исполнение отложенного сигнала
     if m.pending is not None and t >= m.pending["fill_at"]:
         events.append(_fill(m, t, ask0 if m.pending["s"] == 0 else ask1))
+    # ранний рывок фаворита (F, G): своё исполнение и свой сигнал
+    for pend in [p for p in m.early_pending if t >= p["fill_at"]]:
+        m.early_pending.remove(pend)
+        events.append(_fill_early(m, pend, t, ask0 if pend["s"] == 0 else ask1))
+    if settings.EARLY_ON and runtime_state.get("paper_on"):
+        _early_check(m, t, mid0, ask0, ask1, len(m.T) - (1 if appended else 0))
     if m.signaled or not runtime_state.get("paper_on"):
         return [e for e in events if e]
     lo, hi, D = float(runtime_state.get("band_lo")), float(runtime_state.get("band_hi")), int(
@@ -303,22 +331,110 @@ def _signal(m: Tracked, s: int, t: float, q: float, ask: float, hi: float) -> di
 
 def _fill(m: Tracked, t: float, ask: float | None) -> dict | None:
     pend, m.pending = m.pending, None
-    hi = float(runtime_state.get("band_hi"))
+    return _fill_rows(m, pend, t, ask, float(runtime_state.get("band_hi")) + 0.01)
+
+
+def _fill_rows(m: Tracked, pend: dict, t: float, ask: float | None, cap: float) -> dict | None:
+    """Исполнение отложенного сигнала по ask: трогаем только строки бумаги правил этого сигнала
+    (основной сигнал и ранний рывок у одного рынка могут ждать исполнения одновременно)."""
     s = pend["s"]
     team = m.out0 if s == 0 else m.out1
-    rows = storage.q("SELECT id, rule, stake FROM paper WHERE cid=? AND status='pending'", (m.cid,))
-    if ask is None or ask > hi + 0.01 + A.EPS:
+    codes = list(pend["rules"])
+    early = bool(pend.get("early"))
+    ph = ",".join("?" * len(codes))
+    rows = storage.q(f"SELECT id, rule, stake FROM paper WHERE cid=? AND status='pending' AND rule IN ({ph})",
+                     (m.cid, *codes))
+    if not rows:
+        return None                                   # нечего исполнять (строки уже закрыты) — без уведомления
+    if ask is None or ask > cap + A.EPS:
         for r in rows:
             storage.ex("UPDATE paper SET status='missed', t_fill=?, price=?, note=? WHERE id=?",
                        (t, ask, f"ask ушёл {ask if ask is not None else '—'}", r["id"]))
-        return {"kind": "missed", "m": m, "team": team, "ask": ask, "rules": pend["rules"]}
+        return {"kind": "missed", "m": m, "team": team, "ask": ask, "rules": codes, "early": early}
     rate = m.fee_rate if m.fee_rate not in (None, 0) else settings.FEE_RATE
     P, c = A.cost(ask, 0.0, rate, m.fee_exp)
     for r in rows:
         shares = r["stake"] / c
         storage.ex("UPDATE paper SET status='open', t_fill=?, price=?, shares=?, fee=? WHERE id=?",
                    (t, P, shares, shares * (c - P), r["id"]))
-    return {"kind": "fill", "m": m, "team": team, "price": P, "rules": pend["rules"], "feats": pend["feats"]}
+    return {"kind": "fill", "m": m, "team": team, "price": P, "rules": codes, "feats": pend["feats"],
+            "early": early}
+
+
+# ---------------- ранний рывок фаворита (F, G) ----------------
+def _early_init(m: Tracked, hist_n: int) -> dict:
+    """Первый снимок в игре: сторона фаворита и его цена до матча — как в отчёте (A.early_pre). Рывки, которые уже
+    были в пути до этого снимка (бот видит матч не с начала), отмечаем как упущенные — входа по ним не будет."""
+    e = {"s": None, "pre": None, "done": set(), "skip": ""}
+    m.early = e
+    if not A.early_kind_ok(m.kind, m.map_no):
+        e["skip"] = "не матч и не 1-я карта"
+        return e
+    ep = A.early_pre(m.T, m.R, m.start)
+    if ep is None:
+        e["skip"] = "нет цены до матча"
+        return e
+    s, pre, i0 = ep
+    e["s"], e["pre"] = s, pre
+    if not (settings.EARLY_PRE_LO - A.EPS <= pre < settings.EARLY_PRE_HI - A.EPS):
+        e["skip"] = f"фаворит до матча {pre:.2f} — вне коридора"
+        return e
+    win = settings.EARLY_WINDOW_MIN * 60
+    for code, _, rise in early_rules():
+        thr = A.early_thr(pre, rise)
+        for k in range(i0, min(hist_n, len(m.T))):
+            if m.T[k] - m.start > win:
+                break
+            if A._q(m.R, k, s) >= thr - A.EPS:
+                e["done"].add(code)
+                break
+    return e
+
+
+def _early_check(m: Tracked, t: float, mid0: float, ask0, ask1, hist_n: int) -> None:
+    """Сигнал — когда середина цены фаворита не ниже порога на двух снимках подряд (одиночный всплеск тонкого
+    стакана не в счёт; в отчёте то же даёт скользящая медиана из 3 сделок)."""
+    e = m.early if m.early is not None else _early_init(m, hist_n)
+    if e["skip"] or t > m.start + settings.EARLY_WINDOW_MIN * 60:
+        return
+    s, pre = e["s"], e["pre"]
+    q = mid0 if s == 0 else 1.0 - mid0
+    prev, e["prev_q"] = e.get("prev_q"), q
+    if prev is None:
+        return
+    hit = [code for code, _, rise in early_rules()
+           if code not in e["done"] and min(q, prev) >= A.early_thr(pre, rise) - A.EPS]
+    if not hit:
+        return
+    e["done"].update(hit)
+    _signal_early(m, s, t, q, ask0 if s == 0 else ask1, hit, pre)
+
+
+def _signal_early(m: Tracked, s: int, t: float, q: float, ask, codes: list, pre: float) -> None:
+    ph = ",".join("?" * len(codes))
+    have = {r["rule"] for r in storage.q(f"SELECT rule FROM paper WHERE cid=? AND rule IN ({ph})", (m.cid, *codes))}
+    codes = [c for c in codes if c not in have]          # после перезапуска бота: вход по рынку уже записан
+    if not codes:
+        return
+    ent = {"te": int(t), "price": q, "s": s, "st": int(t), "prior": 0, "smax": q, "at_start": False}
+    feats = A.features(m.T, m.R, m.U, m.S, m.start, ent, settings.EARLY_MAX_ASK)
+    feats["pre"] = round(pre, 4)
+    feats["rise"] = round(q - pre, 4)
+    feats["early"] = 1
+    STATE["signals_early"] = STATE.get("signals_early", 0) + 1
+    delay = max(float(m.delay or 0), 0.0) + settings.PAPER_MIN_DELAY_SEC
+    m.early_pending.append({"s": s, "t_signal": t, "sig_ask": ask, "fill_at": t + delay, "rules": list(codes),
+                            "feats": feats, "early": True})
+    team = m.out0 if s == 0 else m.out1
+    for code in codes:
+        storage.ex("INSERT OR IGNORE INTO paper(rule,cid,side,team,title,game,kind,t_signal,sig_price,stake,status,"
+                   "feats,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (code, m.cid, s, team, m.title, m.game, m.kind, t, ask, float(runtime_state.get("stake")),
+                    "pending", json.dumps(feats), f"рывок, задержка {delay:.0f} с"))
+
+
+def _fill_early(m: Tracked, pend: dict, t: float, ask) -> dict | None:
+    return _fill_rows(m, pend, t, ask, settings.EARLY_MAX_ASK)
 
 
 def snapshot_row(m: Tracked, t: float, bk0: dict, bk1: dict) -> tuple | None:
@@ -482,7 +598,7 @@ def settle_paper(cid: str, p0: float, p1: float) -> list:
 # ---------------- статистика бумаги ----------------
 def paper_stats(since: float = 0.0) -> list[dict]:
     out = []
-    for code, name, _ in RULES:
+    for code, name, _ in RULES + early_rules():
         rows = storage.q("SELECT * FROM paper WHERE rule=? AND t_signal>=?", (code, since))
         won = [r for r in rows if r["status"] == "won"]
         lost = [r for r in rows if r["status"] == "lost"]
@@ -502,6 +618,11 @@ def paper_stats(since: float = 0.0) -> list[dict]:
 def event_text(e: dict) -> str:
     m = e["m"]
     rules = ",".join(e.get("rules") or [])
+    if e["kind"] == "fill" and e.get("early"):
+        f = e["feats"]
+        return (f"🧪 Бумага [{rules}] {esc(m.label())}\n"
+                f"Рывок фаворита: купили бы <b>{esc(e['team'])}</b> по {e['price']:.3f}. Цена до матча "
+                f"{f['pre']:.2f}, рост {f['rise']:+.2f}, идёт {f['mins']:.0f} мин.")
     if e["kind"] == "fill":
         f = e["feats"]
         return (f"🧪 Бумага [{rules}] {esc(m.label())}\n"
@@ -514,11 +635,16 @@ def event_text(e: dict) -> str:
         rows = e["rows"]
         if not rows:
             return ""
-        r0 = rows[0]
-        mark = "✅" if r0["status"] == "won" else ("❌" if r0["status"] == "lost" else "↩️")
-        codes = ",".join(r["rule"] for r in rows)
-        return (f"{mark} Итог [{codes}] {esc(m.label())}: {esc(r0['team'])} по {r0['price']:.3f} → "
-                f"{money(r0['pnl'])} на ставку.")
+        groups: dict = {}                       # разные входы одного рынка (A–E и F/G) — отдельными строками
+        for r in rows:
+            groups.setdefault((r["team"], round(r["price"] or 0.0, 4), r["status"]), []).append(r)
+        lines = []
+        for (team, price, st), rs in groups.items():
+            mark = "✅" if st == "won" else ("❌" if st == "lost" else "↩️")
+            codes = ",".join(r["rule"] for r in rs)
+            lines.append(f"{mark} Итог [{codes}] {esc(m.label())}: {esc(team)} по {price:.3f} → "
+                         f"{money(rs[0]['pnl'])} на ставку.")
+        return "\n".join(lines)
     return ""
 
 
