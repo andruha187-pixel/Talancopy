@@ -72,6 +72,18 @@ class Settings:
     SETTLE_PRICE: float = _get_float("SETTLE_PRICE", 0.99)  # цена ≥ этой до самого конца — исход уже решён
     STAKE_USD: float = _get_float("STAKE_USD", 100.0)       # условная ставка в отчёте и на бумаге
 
+    # --- Ранний рывок фаворита: правила F и G (бумага + блок в отчёте) ---
+    # Фаворит до матча (последняя цена перед началом по расписанию) в коридоре [PRE_LO; PRE_HI); в первые
+    # WINDOW_MIN минут его цена выросла на RISE (F) или RISE_G (G) → покупаем его и держим до конца.
+    # Только «матч целиком» и 1-я карта. Архив 60 дн.: F ≈ +2.6%, G ≈ +1.4% (плюс в обеих половинах); фаворит ≥0.80 — минус.
+    EARLY_ON: bool = _get_bool("EARLY_ON", True)
+    EARLY_PRE_LO: float = _get_float("EARLY_PRE_LO", 0.65)
+    EARLY_PRE_HI: float = _get_float("EARLY_PRE_HI", 0.80)
+    EARLY_WINDOW_MIN: float = _get_float("EARLY_WINDOW_MIN", 30.0)
+    EARLY_RISE_F: float = _get_float("EARLY_RISE_F", 0.10)
+    EARLY_RISE_G: float = _get_float("EARLY_RISE_G", 0.15)
+    EARLY_MAX_ASK: float = _get_float("EARLY_MAX_ASK", 0.97)  # к исполнению ask выше — сделка «упущена»
+
     # --- Живые матчи ---
     LIVE_ON: bool = _get_bool("LIVE_ON", True)
     LIVE_DISCOVERY_SEC: int = _get_int("LIVE_DISCOVERY_SEC", 90)
